@@ -25,6 +25,17 @@ it.each([["codex", false], ["claude-code", true], ["opencode", true]])("starts %
   expect(box[1].includes("checked")).toBe(on);
 });
 
+it("restores the archive mode and folder only in the local Codex workspace", () => {
+  vi.stubGlobal("location", { hostname: "127.0.0.1", search: "" });
+  vi.stubGlobal("localStorage", {
+    getItem: () => JSON.stringify({ projectArchive: true, archiveRoot: "C:/Archives/Žluťoučký" })
+  });
+  const markup = source => renderToStaticMarkup(createElement(ExportWorkspace, { source }));
+  expect(markup("codex")).toContain('value="archive" selected=""');
+  expect(markup("codex")).toContain('value="C:/Archives/Žluťoučký"');
+  expect(markup("claude-code")).not.toContain('id="archive-root"');
+});
+
 // Export options are remembered for each kind of chat.
 it("remembers each source's export options, such as leaving out tool results", () => {
   vi.stubGlobal("location", { hostname: "127.0.0.1", search: "" });

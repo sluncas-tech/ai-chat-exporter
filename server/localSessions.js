@@ -9,12 +9,14 @@ import { parseOpenCode } from "../src/parsers/opencode.js";
 import { codexFallbackTitle, isInternalCodexSession } from "../src/parsers/codexMetadata.js";
 import { VERSION, requireSource, localSources } from "../src/appConfig.js";
 import { createClaudeSessions } from "./claudeSessions.js";
+import { readCodexIndex, projectForThread } from "./codexIndex.js";
+import { saveProjectArchive } from "./projectArchive.js";
 
 export const LOCAL_APP_VERSION = VERSION;
 
 export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), ".claude"), codexHome = process.env.CODEX_HOME || path.join(homedir(), ".codex"),
   openCodeHome = path.join(process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share"), "opencode") } = {}) {
-  const files = new Map();
+  let files = new Map();
   const claude = createClaudeSessions(claudeHome);
   const attachmentLists = new Map();
   const inlineAttachments = new Map();
@@ -44,26 +46,12 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
           ...(models.has(s.id) ? { models: models.get(s.id) } : {}) }));
     });
     if (source !== "codex") throw new Error("Unsupported local source.");
-    files.clear();
-    const titles = new Map();
-    const records = new Map();
-    try {
-      const databases = (await readdir(codexHome)).filter(name => /^state_\d+\.sqlite$/.test(name)).sort((a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]));
-      if (databases.length) {
-        const { DatabaseSync } = await import("node:sqlite");
-        const index = new DatabaseSync(path.join(codexHome, databases[0]), { readOnly: true });
-        try {
-          const columns = new Set(index.prepare("PRAGMA table_info(threads)").all().map(c => c.name));
-          const fields = ["id", "name", "title", "source", "thread_source", "agent_path", "rollout_path"].filter(c => columns.has(c));
-          for (const row of index.prepare(`SELECT ${fields.join(",")} FROM threads`).all()) {
-            records.set(row.id, row);
-            const name = row.name?.trim() || (!columns.has("name") && row.title?.length < 200 && !row.title.includes("\n") ? row.title : "");
-            if (name) titles.set(row.id, name);
-          }
-        }
-        finally { index.close(); }
-      }
-    } catch { /* Older Codex versions may only have the JSONL session index. */ }
+    const nextFiles = new Map();
+    let index;
+    try { index = await readCodexIndex(codexHome); }
+    catch { /* Keep normal listing available if the SQLite index cannot be read. */ }
+    const records = index?.threads ?? new Map();
+    const titles = new Map([...records].filter(([, row]) => row.displayTitle).map(([id, row]) => [id, row.displayTitle]));
     try {
       const indexNames = new Map();
       for (const line of (await readFile(path.join(codexHome, "session_index.jsonl"), "utf8")).split("\n")) {
@@ -109,9 +97,11 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
       for (const part of parts) if (await hasCodexConversation(part.filename)) { spoken = true; break; }
       if (!spoken) continue;
       const title = titles.get(sessionID) || codexFallbackTitle(path.basename(parts[0].filename).replace(/\.zst$/, ""));
-      files.set(id, { parts, title });
-      results.push({ id, title, updatedAt: new Date(Math.max(...parts.map(part => part.mtime.getTime()))).toISOString() });
+      const project = projectForThread(index, sessionID);
+      nextFiles.set(id, { parts, title, project, sessionID });
+      results.push({ id, title, ...project, updatedAt: new Date(Math.max(...parts.map(part => part.mtime.getTime()))).toISOString() });
     }
+    files = nextFiles;
     return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
   async function get(source, id, keep) {
@@ -137,7 +127,15 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
     if (source !== "codex") throw new Error("Unsupported local source.");
     const file = files.get(id);
     if (!file) throw new Error("Scan sessions again before opening this session.");
-    const parser = createCodexParser({ fileName: path.basename(file.parts[0].filename).replace(/\.zst$/, ""), title: file.title, storeAttachment: keep });
+    const { session, snapshot } = await readCodexSnapshot(file, keep);
+    rawSnapshots.set(id, snapshot);
+    return session;
+  }
+  async function readCodexSnapshot(file, keep, forArchive = false) {
+    const parser = createCodexParser({
+      fileName: path.basename(file.parts[0].filename).replace(/\.zst$/, ""), title: file.title, storeAttachment: keep,
+      attachmentRecordKey: forArchive ? line => createHash("sha256").update(line).digest("hex") : undefined
+    });
     const snapshot = [];
     for (const part of file.parts) {
       const resolved = await realpath(part.filename);
@@ -147,8 +145,7 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
       const after = await stat(resolved);
       snapshot.push({ resolved, name: path.basename(resolved), size: before.size, mtimeMs: before.mtimeMs, stable: before.size === after.size && before.mtimeMs === after.mtimeMs });
     }
-    rawSnapshots.set(id, snapshot);
-    return parser.finish();
+    return { session: { ...parser.finish(), ...file.project }, snapshot };
   }
   async function open(source, id) {
     const inline = inlineAttachmentStore();
@@ -163,9 +160,11 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
   }
   async function attachment(source, id, index) {
     requireSource(source);
-    const entry = attachmentLists.get(source + ":" + id)?.[index];
+    return readAttachment(attachmentLists.get(source + ":" + id)?.[index], inlineAttachments.get(source + ":" + id));
+  }
+  async function readAttachment(entry, inline) {
     if (entry?.url.startsWith("local:")) {
-      const bytes = inlineAttachments.get(source + ":" + id)?.[Number(entry.url.slice(6))];
+      const bytes = inline?.[Number(entry.url.slice(6))];
       if (!bytes) throw new Error("This attachment is no longer loaded. Open the session again.");
       return { bytes, type: entry.mime || "application/octet-stream" };
     }
@@ -178,6 +177,9 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
     if (source !== "codex") throw new Error("Raw export is only supported for Codex.");
     const snapshot = rawSnapshots.get(id);
     if (!snapshot) throw new Error("Open the session before exporting raw data.");
+    return writeSnapshot(snapshot, write);
+  }
+  async function writeSnapshot(snapshot, write) {
     const check = async part => {
       const current = await stat(part.resolved);
       if (!part.stable || current.size !== part.size || current.mtimeMs !== part.mtimeMs ||
@@ -188,9 +190,37 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
       await forEachLine(part.resolved, async line => { await write(line + "\n"); });
       await check(part);
     }
+    for (const part of snapshot) await check(part);
     return snapshot.map(({ name, size }) => ({ name, size }));
   }
-  return { list, get: open, attachment, raw };
+  async function archive(root, ids, options, signal) {
+    await list("codex");
+    const selection = files;
+    const index = await readCodexIndex(codexHome);
+    return saveProjectArchive({ root, codexHome, ids, options, signal, async openSession(id) {
+      const file = selection.get(id);
+      if (!file) throw new Error("A selected Codex chat is no longer available. Refresh chats.");
+      const inline = inlineAttachmentStore();
+      const { session, snapshot } = await readCodexSnapshot(file, record => inline.keep(record), true);
+      if (file.sessionID && session.id && session.id !== file.sessionID) throw new Error("Codex session ID disagrees with its rollout name.");
+      session.id = session.id || file.sessionID;
+      if (!session.id) throw new Error("The rollout has no stable Codex conversation ID.");
+      const project = projectForThread(index, session.id);
+      if (project.projectStatus === "ambiguous") throw new Error("Conflicting or duplicate project identity in the Codex indexes.");
+      Object.assign(session, project);
+      session.title = index.threads.get(session.id)?.displayTitle || session.title;
+      session.rawParts = snapshot.map(({ name, size }) => ({ name, size }));
+      return {
+        session,
+        writeRaw: write => writeSnapshot(snapshot, write),
+        loadAttachment: async attachment => {
+          const { bytes, type } = await readAttachment(attachment, inline.stored);
+          return new Blob([bytes], { type });
+        }
+      };
+    } });
+  }
+  return { list, get: open, attachment, raw, archive };
 }
 
 // True when a rollout holds at least one user or assistant message. Stops at
@@ -270,14 +300,29 @@ export function localSessionsMiddleware(store = createLocalSessions(), { downloa
     const host = req.headers.host || "";
     const origin = req.headers.origin;
     const saving = req.method === "POST" && req.url.startsWith("/api/local-sessions/save?");
+    const archiving = req.method === "POST" && req.url === "/api/local-sessions/archive";
     if (!/^127\.0\.0\.1:\d+$/.test(host) || (origin && origin !== `http://${host}`) ||
-        req.headers["x-ai-exporter"] !== "local-sessions" || (req.method !== "GET" && !saving)) {
+        req.headers["x-ai-exporter"] !== "local-sessions" || (req.method !== "GET" && !saving && !archiving)) {
       res.statusCode = 403;
       return res.end(JSON.stringify({ error: "Only the local exporter can read sessions." }));
     }
     try {
       const url = new URL(req.url, `http://${host}`);
       if (saving) return res.end(JSON.stringify(await save(url.searchParams, req)));
+      if (archiving) {
+        if (req.headers["content-type"] !== "application/json") throw new Error("Expected an archive request in JSON.");
+        const controller = new AbortController();
+        res.on("close", () => controller.abort());
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 1024 * 1024) throw new Error("Archive request is too large.");
+          chunks.push(chunk);
+        }
+        const { root, ids, frontmatter } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        return res.end(JSON.stringify(await store.archive(root, ids, { frontmatter: frontmatter === true }, controller.signal)));
+      }
       if (url.pathname !== "/api/local-sessions") throw new Error("Unknown endpoint.");
       if (url.searchParams.get("status") === "1") return res.end(JSON.stringify({ app: "ai-chat-exporter", version: LOCAL_APP_VERSION, sources: localSources() }));
       const source = url.searchParams.get("source");

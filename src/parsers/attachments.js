@@ -1,8 +1,9 @@
 // Only structured attachment records qualify. Never interpret paths in chat
 // prose or tool commands as permission to read files from the computer.
-export function attachmentText(part, attachments) {
-  const url = typeof part.image_url === "object" ? part.image_url.url : part.image_url || part.url;
-  if (typeof url !== "string" || !url) return "[Attachment unavailable in saved session]";
+export function attachmentText(part, attachments, trackMissing = false) {
+  const location = typeof part.image_url === "object" ? part.image_url?.url : part.image_url || part.url;
+  const url = typeof location === "string" ? location : "";
+  if (!url && !trackMissing) return "[Attachment unavailable in saved session]";
   const mime = part.mime || part.media_type || (/^data:([^;,]+)/.exec(url)?.[1]) || "";
   const image = part.type?.includes("image") || mime.startsWith("image/");
   let label = part.filename || "";

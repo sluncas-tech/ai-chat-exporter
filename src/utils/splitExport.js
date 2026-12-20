@@ -12,9 +12,9 @@ async function digest(bytes) {
 const bytesOf = content => typeof content === "string" ? new TextEncoder().encode(content) : content;
 const json = value => JSON.stringify(value, null, 2) + "\n";
 
-export async function splitSessionFiles(session, options, loadAttachment, raw, signal) {
-  if (session.source !== "Codex" || !(raw instanceof Blob)) throw new Error("Split export requires a local Codex raw snapshot.");
-  const stem = sanitizeFilename(session.title, "chat-export");
+export async function splitSessionFiles(session, options, loadAttachment, raw, signal, layout = {}) {
+  if (session.source !== "Codex" || (!(raw instanceof Blob) && !layout.rawEntry)) throw new Error("Split export requires a local Codex raw snapshot.");
+  const stem = layout.stem ?? sanitizeFilename(session.title, "chat-export");
   let md = generateMarkdown(session, splitOptions(options));
   const files = [], entries = [], attachments = [], failures = [], images = new Map();
   let duplicates = 0;
@@ -29,6 +29,7 @@ export async function splitSessionFiles(session, options, loadAttachment, raw, s
     const reference = "attachment:" + index;
     const label = String(attachment.label || "attachment");
     const record = { index, reference, label, mime: attachment.mime || null, visible: md.includes("(" + reference + ")") };
+    if (attachment.identity && layout.rawEntry) record.identity = attachment.identity;
     attachments.push(record);
     try {
       const blob = await loadAttachment(attachment, index, signal);
@@ -40,7 +41,8 @@ export async function splitSessionFiles(session, options, loadAttachment, raw, s
       name = name.replace(/[:*?"<>|\p{Cc}]/gu, "-").replace(/^\.+/, "").replace(/[. ]+$/, "").slice(-160) || "attachment";
       const ext = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" }[blob.type];
       if (isImage && ext && !name.toLowerCase().endsWith(ext)) name = name.replace(/\.[^.]+$/, "") + ext;
-      const filename = isImage && images.has(hash) ? images.get(hash) : (isImage ? "images/" : "files/") + (index + 1) + "-" + name;
+      const basename = layout.attachmentName ? layout.attachmentName(index, name) : (index + 1) + "-" + name;
+      const filename = isImage && images.has(hash) ? images.get(hash) : (isImage ? "images/" : "files/") + basename;
       if (isImage && images.has(hash)) duplicates++;
       else {
         await add(filename, bytes, isImage ? "image" : "attachment", hash);
@@ -49,6 +51,7 @@ export async function splitSessionFiles(session, options, loadAttachment, raw, s
       record.path = filename;
       record.status = "saved";
       md = md.replaceAll("(" + reference + ")", "(<" + filename + ">)");
+      if (blob.recovered) record.recovered = true;
     } catch (error) {
       signal.throwIfAborted();
       record.status = "unavailable";
@@ -58,12 +61,14 @@ export async function splitSessionFiles(session, options, loadAttachment, raw, s
     }
   }
   await add(stem + ".md", md, "conversation");
-  await add(stem + ".jsonl", await raw.arrayBuffer(), "raw");
+  if (layout.rawEntry) entries.push(layout.rawEntry);
+  else await add(stem + ".jsonl", await raw.arrayBuffer(), "raw");
   await add(stem + ".metadata.json", json({
     schema_version: 1, source: "codex", conversation_id: session.id || null, title: session.title,
     created_at: session.startedAt || null, updated_at: session.endedAt || null, exported_at: new Date().toISOString(),
     message_count: session.messages.filter(m => m.blocks.some(b => b.type === "text" && b.text?.trim())).length,
-    project_title: null, raw_format: "jsonl", exporter_version: VERSION,
+    project_id: session.projectId ?? null, project_title: session.projectTitle ?? null,
+    project_status: session.projectStatus ?? "unknown", raw_format: "jsonl", exporter_version: VERSION,
     export_formats: { markdown: true, raw_data: true }, history_status: "unknown",
     history_basis: "discovered rollout pages", raw_parts: session.rawParts || [],
     raw_normalization: "UTF-8 lines joined with LF", warnings: [...(session.warnings || []), ...failures]

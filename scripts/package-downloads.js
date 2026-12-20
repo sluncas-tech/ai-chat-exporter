@@ -26,6 +26,9 @@ globalThis.AIChatExporterCore.stampZip(extension);
 await writeFile(path.join(output, "ai-chat-exporter-extension.zip"), await extension.generateAsync({ type: "nodebuffer", platform: "UNIX", compression: "DEFLATE" }));
 const local = new JSZip();
 for (const directory of ["dist", "server", "src/parsers"]) await addTree(local, directory, "ai-chat-exporter-local/" + directory);
+for (const file of ["src/utils/splitExport.js", "src/utils/download.js", "src/generators/markdown.js"]) {
+  local.file("ai-chat-exporter-local/" + file, await readFile(file));
+}
 local.file("ai-chat-exporter-local/src/appConfig.js", await readFile("src/appConfig.js"));
 // The local UI offers both downloads. Include exactly these, never the Mac
 // archive itself or anything else left in dist/downloads from a prior run.
