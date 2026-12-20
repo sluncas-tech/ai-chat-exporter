@@ -64,10 +64,17 @@ export function createCodexParser(opts = {}) {
   };
 
   let lineIndex = 0;
-  const store = (content) => {
+  const store = (content, line) => {
     const before = attachments.length;
-    const text = collectText(content, attachments);
-    if (opts.storeAttachment) for (let i = before; i < attachments.length; i++) attachments[i] = opts.storeAttachment(attachments[i]);
+    const text = collectText(content, attachments, !!opts.attachmentRecordKey);
+    if (opts.storeAttachment && attachments.length > before) {
+      const recordKey = opts.attachmentRecordKey?.(line);
+      for (let i = before; i < attachments.length; i++) {
+        const attachment = attachments[i];
+        if (recordKey) attachment.identity = recordKey + ":" + (i - before);
+        attachments[i] = opts.storeAttachment(attachment);
+      }
+    }
     return text;
   };
 
@@ -98,7 +105,7 @@ export function createCodexParser(opts = {}) {
     switch (p.type) {
       case "message": {
         if (!["user", "assistant"].includes(p.role)) break; // injected instructions
-        const text = store(p.content);
+        const text = store(p.content, line);
         if (p.role === "user") {
           const cleaned = cleanUserText(text);
           if (!cleaned) break; // pure scaffolding turn
@@ -144,7 +151,7 @@ export function createCodexParser(opts = {}) {
 
       case "custom_tool_call_output":
       case "function_call_output": {
-        const out = store(p.output);
+        const out = store(p.output, line);
         pushAssistant(
           { type: "tool_result", tool_use_id: p.call_id, content: out, is_error: false },
           obj.timestamp
@@ -180,7 +187,7 @@ export function createCodexParser(opts = {}) {
   return { push, finish };
 }
 
-function collectText(content, attachments) {
+function collectText(content, attachments, trackMissing) {
   if (!content) return "";
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -190,7 +197,7 @@ function collectText(content, attachments) {
       if (!b || typeof b !== "object") return "";
       // input_text / output_text / summary_text all use `text`.
       if (typeof b.text === "string") return b.text;
-      if (attachments && ["input_image", "image", "input_file", "file"].includes(b.type)) return attachmentText(b, attachments);
+      if (attachments && ["input_image", "image", "input_file", "file"].includes(b.type)) return attachmentText(b, attachments, trackMissing);
       return "";
     })
     .filter(Boolean)

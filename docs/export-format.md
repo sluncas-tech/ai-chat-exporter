@@ -1,6 +1,6 @@
 # Oddělený export konverzace a technických dat
 
-Stav: návrh před implementací, 2026-12-19.
+Stav k 2026-12-20. Rozdělený export a projektový archiv jsou dostupné v lokální aplikaci pro Codex. Části o dalších zdrojích popisují návrh.
 
 ## Cíl a motivace
 
@@ -118,7 +118,7 @@ Přidat režim Markdown + raw data (oddělené technické údaje). Zachovat stá
 - Dostupnost úplných dat jednotlivých webových poskytovatelů a bezpečnostní redakce.
 - Praktické ověření velkých exportů a Windows.
 - Licence: v dosud prozkoumaném stromu nebyl nalezen LICENSE. Vyjasnit oprávnění k úpravám a distribuci před publikováním upravené verze.
-- Návrh není implementace; žádné testy zatím nebyly spuštěny. Pro testy používat anonymizované nebo syntetické vzorky.
+- Pro testy používat anonymizované nebo syntetické vzorky.
 
 
 ## Druhá etapa: správa lokálního archivu podle projektů
@@ -129,6 +129,28 @@ Cílová struktura: nastavitelný kořen archivu / poskytovatel / projekt / konv
 
 Při opakovaném exportu vyhledat projekt a konverzaci podle ID v metadatech. Přejmenování projektu nebo konverzace promítnout do cest, přesun konverzace do jiného projektu řešit podle jejího ID. Aktualizovat manifest a relativní odkazy při změně názvů souborů. Při kolizi s cizím adresářem nepřepisovat; zvolit bezpečný odlišný název. Neodstraňovat archiv při smazání zdroje. Aktualizaci nejprve připravit a ověřit, zachovat dříve získané přílohy i při jejich pozdější nedostupnosti; při chybě ponechat původní archiv. Nejednoznačné či duplicitní identifikátory hlásit, nikoli automaticky slučovat. Existující exporty mimo nový kořen automaticky nepřesouvat.
 
-Kořen archivu uživatelsky nastavitelný a zapamatovaný. Způsob výběru adresáře a bezpečné transakční aktualizace upřesnit před implementací. Pouze čtení databáze Codexu. Starší globální JSON obsahuje legacy projektové vazby; jeho podporu zatím odložit. Tabulku thread_attachments prozkoumat samostatně, obsah zatím neověřen.
+V lokální aplikaci na `127.0.0.1` zvol **Export options → Export format → Codex project archive**. Do **Archive folder** zadej úplnou cestu k existující lokální složce. Aplikace si cestu i režim pamatuje v prohlížeči. Po výběru konverzací spusť **Save to project archive** nebo potvrď dávkový export. Volby **Markdown** a **Markdown + raw JSONL** dál ukládají původní samostatné exporty. Změna kořene založí archiv v nové složce.
 
-Praktické výsledky první etapy: uživatel potvrdil testy, lint, build, dávkový export a čitelný MD na Windows; vzorek přibližně 90 kB MD a 23 MB JSONL. Některé dočasné obrázky ze schránky nedostupné i v Codexu. Evidence těchto příloh v manifestu dosud neověřena. Přechodná chyba načítání zmizela po restartu; příčina nepotvrzena. Druhá etapa zatím návrh, bez změn aplikačního kódu.
+```text
+Archiv/
+  Codex/
+    Název projektu/
+      _project.json
+      Název konverzace/
+        Název konverzace.md
+        Název konverzace.jsonl
+        Název konverzace.metadata.json
+        manifest.json
+        images/
+        files/
+    No project/
+    Unknown project/
+```
+
+- `_project.json` obsahuje `schema_version`, `source`, `project_id`, `title` a `project_status`. Metadata konverzace mají `project_id`, `project_title` a `project_status`. Hodnota `unassigned` znamená, že řádek chatu v SQLite výslovně obsahuje NULL. Hodnota `unknown` označuje chybějící vazbu ve starším schématu, chybějící řádek nebo nedohledatelný projekt. Tyto stavy mají samostatné složky. Vazby čte aplikace z SQLite v režimu read-only. Starší globální JSON a tabulka `thread_attachments` do archivace nevstupují.
+- Pro názvy se používá Unicode, kolize se řeší bez ohledu na velikost písmen. Příliš dlouhé názvy se zkrátí podle délky kořene. Pro cizí složku se stejným názvem aplikace vybere volné jméno s číselnou příponou. Duplicitní ID a soubory uvnitř dřívějšího exportu, které chybí v jeho manifestu, vyžadují zásah před aktualizací.
+- Aplikace před výměnou vytvoří novou verzi v dočasné složce uvnitř archivu a ověří její manifest, velikosti a SHA-256. Při chybě během výměny vrátí již provedené přesuny. Dávka ukládá jednotlivé chaty samostatně. Dříve uložené chaty zůstanou v archivu i při chybě nebo zrušení dalšího chatu. Zámek archivu brání souběžným zápisům dvou exportérů. Během exportu ponech obsah archivu bez ručních přesunů.
+- Při nedostupné příloze se zkontroluje identita zdrojového záznamu, pozice přílohy uvnitř záznamu a SHA-256 uložených bajtů. Obnovenou přílohu označuje v manifestu příznak `recovered`. Dříve uložené verze bez použitelné aktuální reference zůstávají pod `images/` či `files/` se stavem `retained`. Přílohy bez dostupného zdroje nebo ověřené kopie mají stav `unavailable`. Archiv ukládá inline a lokální soubory. Vzdálené URL server nestahuje.
+- Když je proces násilně ukončen během výměny, může zůstat složka `.archive-lock` a pracovní složka `.archive-…` uvnitř `Codex`. Nejprve ověř, že žádný exportér neběží, a zazálohuj složku `Codex`. Soubor `recovery.json` v pracovní složce uvádí původní a cílové cesty relativně k `Codex`. Podle stavu lze najít původní konverzaci v `old-chat`, původní složku projektu v `project` nebo jeho původní marker v `old-project.json`. Před odstraněním zámku obnov platnou strukturu a ověř, že jedno ID patří jedné složce.
+
+Praktické výsledky první etapy: uživatel potvrdil testy, lint, build, dávkový export a čitelný MD na Windows; vzorek přibližně 90 kB MD a 23 MB JSONL. Některé dočasné obrázky ze schránky nedostupné i v Codexu. Evidence těchto příloh v manifestu dosud neověřena. Přechodná chyba načítání zmizela po restartu; příčina nepotvrzena.
