@@ -206,7 +206,7 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
       session.id = session.id || file.sessionID;
       if (!session.id) throw new Error("The rollout has no stable Codex conversation ID.");
       const project = projectForThread(index, session.id);
-      if (project.projectStatus === "ambiguous") throw new Error("Duplicate chat or project ID in the Codex index.");
+      if (project.projectStatus === "ambiguous") throw new Error("Conflicting or duplicate project identity in the Codex indexes.");
       Object.assign(session, project);
       session.title = index.threads.get(session.id)?.displayTitle || session.title;
       session.rawParts = snapshot.map(({ name, size }) => ({ name, size }));

@@ -59,7 +59,7 @@ async function scanArchive(provider) {
       if (meta?.source !== "codex") continue;
       if (meta.schema_version !== 1 || typeof meta.conversation_id !== "string" || !meta.conversation_id ||
           keyFor(meta.project_status, meta.project_id) !== projectKey) throw new Error("Invalid Codex conversation metadata in the archive.");
-      insertUnique(chats, meta.conversation_id, { project: project.name, name: chat.name, dir: chatPath }, "conversation");
+      insertUnique(chats, meta.conversation_id, { project: project.name, status, name: chat.name, dir: chatPath }, "conversation");
     }
   }
   return { projects, chats };
@@ -241,6 +241,9 @@ async function updateConversation(provider, source, options, signal) {
   const { session } = source;
   const { projects, chats } = await scanArchive(provider);
   const old = chats.get(session.id);
+  if (old?.status === "assigned" && session.projectStatus === "unknown") {
+    throw new Error("The current Codex project membership could not be verified. The archived chat stays in its existing project.");
+  }
   const marker = { schema_version: 1, source: "codex", project_id: session.projectId,
     project_status: session.projectStatus, title: session.projectTitle ?? buckets[session.projectStatus] };
   const project = projects.get(keyFor(session.projectStatus, session.projectId));
