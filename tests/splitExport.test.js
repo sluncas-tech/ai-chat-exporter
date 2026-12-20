@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { createHash } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { splitSessionFiles } from "../src/utils/splitExport.js";
 
 it("keeps raw events separate and archives visible and technical attachments", async () => {
