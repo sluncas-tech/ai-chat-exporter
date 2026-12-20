@@ -2,6 +2,7 @@
 // Coordinates in-place tab scraping and delegates zipping/downloading to an offscreen document.
 
 importScripts("exportSelection.js");
+importScripts("chatgptArchiveData.js", "archiveConnection.js");
 
 let isCancelled = false;
 let isExporting = false;
@@ -148,24 +149,39 @@ function signalTabCancellation(tabId, runId) {
 async function installTabCancellationBridge(tabId) {
   await chrome.scripting.executeScript({
     target: { tabId },
-    args: [2],
+    args: [3],
     func: bridgeVersion => {
       if (globalThis.__aiChatExporterCancelBridgeVersion === bridgeVersion) return;
       globalThis.__aiChatExporterCancelBridgeVersion = bridgeVersion;
-      let chainParts = [];
+      let chainParts = [], size = 0;
       document.addEventListener("__aiChatExporterChainPart", event => {
-        const part = JSON.parse(event.detail);
-        if (part.begin) {
-          globalThis.__aiChatExporterPreloadedChain = { runId: part.runId, messages: [] };
+        if (typeof event.detail !== "string" || event.detail.length > 2 * 1024 * 1024) return;
+        try {
+          const part = JSON.parse(event.detail);
+          if (part.begin) {
+            globalThis.__aiChatExporterPreloadedChain = { runId: part.runId, messages: [], archive: null };
+            chainParts = [];
+            size = 0;
+            return;
+          }
+          const chain = globalThis.__aiChatExporterPreloadedChain;
+          if (!chain || chain.runId !== part.runId || typeof part.chunk !== "string" || part.chunk.length > 256 * 1024) return;
+          if (part.archive || chain.archiveExpected) {
+            size += part.chunk.length;
+            if (size > 64 * 1024 * 1024 || chain.messages.length > 20000) throw new Error("Too much archive data.");
+          }
+          chainParts.push(part.chunk);
+          if (part.last) {
+            const value = JSON.parse(chainParts.join(""));
+            if (part.archive) {
+              chain.archive = value;
+              chain.archiveExpected = true;
+            } else chain.messages.push(value);
+            chainParts = [];
+          }
+        } catch {
           chainParts = [];
-          return;
-        }
-        const chain = globalThis.__aiChatExporterPreloadedChain;
-        if (!chain || chain.runId !== part.runId) return;
-        chainParts.push(part.chunk);
-        if (part.last) {
-          chain.messages.push(JSON.parse(chainParts.join("")));
-          chainParts = [];
+          delete globalThis.__aiChatExporterPreloadedChain;
         }
       });
       chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -262,7 +278,7 @@ function chatGptConversationInfo(url) {
   }
 }
 
-async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId) {
+async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId, archiveMode = false) {
   let info = chatGptConversationInfo(tabUrl);
   try {
     // Prefer the page's live location over any cached tabs API value. This is
@@ -306,7 +322,7 @@ async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId)
     await chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
-      files: ["chatgptConversation.js"],
+      files: archiveMode ? ["chatgptArchiveData.js", "chatgptConversation.js"] : ["chatgptConversation.js"],
     });
     if (isCancelled) {
       return { conversationId, messages: null, error: "Export cancelled.", cancelled: true };
@@ -315,8 +331,8 @@ async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId)
     const [execution] = await chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
-      args: [conversationId, projectId, includeMedia === true, runId],
-      func: async (id, currentProjectId, shouldResolveMedia, exportRunId) => {
+      args: [conversationId, projectId, includeMedia === true, runId, archiveMode],
+      func: async (id, currentProjectId, shouldResolveMedia, exportRunId, archiveMode) => {
         const controller = new AbortController();
         let cancelledByExporter = false;
         const onExporterCancel = event => {
@@ -336,8 +352,12 @@ async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId)
           controller.abort();
         }
         // The user can cancel; large chats have no aggregate time limit.
-        const abortMessage = () => "Export cancelled.";
-        const timer = null;
+        let archiveTimedOut = false;
+        const abortMessage = () => archiveTimedOut ? "ChatGPT archive history timed out." : "Export cancelled.";
+        const timer = archiveMode ? setTimeout(() => {
+          archiveTimedOut = true;
+          controller.abort();
+        }, 5 * 60 * 1000) : null;
         let authentication = "ChatGPT session was not checked";
         try {
           // ChatGPT's root bootstrap contains the selected account and the
@@ -446,6 +466,46 @@ async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId)
           ];
           const attempts = [];
           const seen = new Set();
+
+          const archiveData = globalThis.AIChatGPTArchiveData;
+          let workspace;
+          if (archiveMode) {
+            const userId = fetchedSession?.user?.id ?? bootstrapSession?.user?.id;
+            if (typeof userId !== "string" || !userId || typeof accountId !== "string" || !accountId ||
+                archiveData.route(location.href)?.id !== id) throw new Error("The current ChatGPT workspace could not be verified.");
+            const bytes = new TextEncoder().encode(JSON.stringify([userId, accountId]));
+            workspace = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("");
+          }
+
+          async function getProjectName(projectId, headers) {
+            if (!archiveData.projectId(projectId)) return null;
+            // Read only the sidebar route already loaded by this page. Its
+            // catalog may be partial, so a missing entry proves nothing.
+            const route = performance.getEntriesByType("resource").map(entry => {
+              try { return new URL(entry.name); } catch { return null; }
+            }).find(url => url?.origin === location.origin && /^\/backend-api\/gizmos\/(?:snorlax\/)?sidebar\/?$/.test(url.pathname));
+            if (!route) return null;
+            route.search = "";
+            route.hash = "";
+            try {
+              const catalogHeaders = globalThis.ChatGPTConversationGraph.fileRequestHeaders(headers);
+              const response = await fetch(route, { headers: catalogHeaders, credentials: "same-origin", redirect: "error",
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
+              if (!response.ok) return null;
+              const reader = response.body.getReader(), chunks = [];
+              let size = 0;
+              try {
+                for (;;) {
+                  const { value, done } = await reader.read();
+                  if (done) break;
+                  size += value.byteLength;
+                  if (size > 2 * 1024 * 1024) return null;
+                  chunks.push(value);
+                }
+              } finally { await reader.cancel().catch(() => {}); }
+              return archiveData.projectName(JSON.parse(await new Blob(chunks).text()), projectId);
+            } catch { return null; }
+          }
 
           const resolveMessageMedia = async (messages, headers, conversationContext = {}) => {
             if (!shouldResolveMedia) {
@@ -1161,20 +1221,34 @@ async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId)
               const result = await globalThis.ChatGPTConversationGraph.fetchActiveMessages(id, {
                 headers: variant.headers,
                 signal: controller.signal,
+                ...(archiveMode ? { captureRaw: { maxRaw: archiveData.limits.raw }, maxPages: archiveData.limits.pages } : {}),
               });
+              const first = result.raw?.pages?.[0] ?? result.raw?.graph;
+              let archive;
+              if (archiveMode) {
+                if (first?.conversation_id !== id || archiveData.route(location.href)?.id !== id ||
+                    result.messages.length > archiveData.limits.messages ||
+                    result.messages.reduce((n, message) => n + (message.attachments?.length || 0), 0) > archiveData.limits.attachments) {
+                  throw new Error("The ChatGPT archive history could not be verified or exceeds its limits.");
+                }
+                archive = { id, workspace, raw: archiveData.redact(result.raw),
+                  projectTitle: await getProjectName(first.gizmo_id, variant.headers), routeProject: currentProjectId };
+              }
               const media = await resolveMessageMedia(
                 result.messages,
                 variant.headers,
                 result
               );
               document.dispatchEvent(new CustomEvent("__aiChatExporterChainPart", { detail: JSON.stringify({ begin: true, runId: exportRunId }) }));
-              for (const message of media.messages) {
-                if (controller.signal.aborted) throw new Error(abortMessage());
-                const json = JSON.stringify(message);
+              const sendChainPart = (value, archive) => {
+                const json = JSON.stringify(value);
                 for (let offset = 0; offset < json.length; offset += 256 * 1024) {
-                  document.dispatchEvent(new CustomEvent("__aiChatExporterChainPart", { detail: JSON.stringify({ runId: exportRunId, chunk: json.slice(offset, offset + 256 * 1024), last: offset + 256 * 1024 >= json.length }) }));
+                  if (controller.signal.aborted) throw new Error(abortMessage());
+                  document.dispatchEvent(new CustomEvent("__aiChatExporterChainPart", { detail: JSON.stringify({ runId: exportRunId, archive, chunk: json.slice(offset, offset + 256 * 1024), last: offset + 256 * 1024 >= json.length }) }));
                 }
-              }
+              };
+              if (archive) sendChainPart(archive, true);
+              for (const message of media.messages) sendChainPart(message, false);
               return {
                 status: "success",
                 endpoint: result.endpoint,
@@ -1264,6 +1338,7 @@ async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId)
         conversationId,
         ready: true,
         runId,
+        documentId: execution.documentId,
         messageCount: result.messageCount,
         pages: result.pages,
         source: result.source,
@@ -1309,6 +1384,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === "startExport") {
+    if (request.options?.archive && (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html"))) {
+      sendResponse({ status: "error", error: "Start ChatGPT archive exports from the extension popup." });
+      return true;
+    }
     if (isExporting) {
       sendResponse({
         status: "error",
@@ -1319,6 +1398,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     const exportTargets = globalThis.AIChatExporterSelection.requestedTargets(request);
+    if (request.options?.archive && exportTargets.length > 25) {
+      sendResponse({ status: "error", error: "Select at most 25 ChatGPT chats per archive batch." });
+      return true;
+    }
     if (!globalThis.AIChatExporterSelection.hasBatchConfirmation(request, exportTargets)) {
       sendResponse({ status: "error", error: "Review and confirm the selected batch twice before exporting." });
       return true;
@@ -1343,7 +1426,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     const manifest = chrome.runtime.getManifest();
     logProgress(`AI Chat Exporter v${manifest.version_name || manifest.version} started this run.`, "info");
 
-    runBatchExport(exportTargets, request.options, runId, abortController.signal)
+    const options = request.options?.archive ? { archive: true, includeMedia: true, repliesOnly: false,
+      includeThinking: false, includeTools: false, includeToolResults: false } : request.options;
+    runBatchExport(exportTargets, options, runId, abortController.signal)
       .then(missingMedia => finishExportRun(runId, null, missingMedia))
       .catch(err => finishExportRun(runId, err));
 
@@ -1470,6 +1555,11 @@ async function runBatchExport(targetTabs, options, runId, signal) {
 
   try {
     // Keep service worker alive by opening the offscreen document immediately
+    const connection = globalThis.AIChatGPTArchiveConnection;
+    const pairing = options?.archive ? await connection.paired() : null;
+    if (options?.archive && (!pairing || !await chrome.permissions.contains({ origins: [connection.pattern] }))) {
+      throw new Error("Pair the extension with the local app or use Downloads.");
+    }
     await setupOffscreenDocument('offscreen.html');
     throwIfExportCancelled(signal);
 
@@ -1489,6 +1579,11 @@ async function runBatchExport(targetTabs, options, runId, signal) {
           throw new Error("The selected Chrome tab no longer has a valid tab id.");
         }
         let tabObj = await chrome.tabs.get(tabId);
+        const archive = options?.archive === true;
+        const archiveRoute = archive ? globalThis.AIChatGPTArchiveData.route(tabObj.url) : null;
+        if (archive && (!archiveRoute || archiveRoute.id !== globalThis.AIChatGPTArchiveData.route(discoveredUrl)?.id)) {
+          throw new Error("The selected ChatGPT tab changed or has no stable conversation ID.");
+        }
         throwIfExportCancelled(signal);
         tabTitle = tabObj && tabObj.title ? tabObj.title : tabTitle;
         if (tabObj && (tabObj.discarded || tabObj.status === "unloaded")) {
@@ -1623,8 +1718,12 @@ async function runBatchExport(targetTabs, options, runId, signal) {
           tabObj && (tabObj.url || tabObj.pendingUrl) || discoveredUrl,
           tabTitle,
           !!(options && options.includeMedia),
-          runId
+          runId,
+          archive
         );
+        if (archive && (!chatGptContext?.ready || chatGptContext.conversationId !== archiveRoute.id)) {
+          throw new Error("Could not verify the selected ChatGPT conversation and its raw history.");
+        }
         throwIfExportCancelled(signal);
 
         // Truthly keeps the open chat in React state, which only the page's
@@ -1642,10 +1741,18 @@ async function runBatchExport(targetTabs, options, runId, signal) {
         }
 
         logProgress(`Injecting scraper script...`, "info");
-        await chrome.scripting.executeScript({
+        const [injection] = await chrome.scripting.executeScript({
           target: { tabId: tabId },
-          files: ["chatgptConversation.js", "browserAdapters.js", "extraBrowserAdapters.js", "exportCore.js", "exportTransport.js", "contentScript.js"]
+          files: ["chatgptArchiveData.js", "chatgptConversation.js", "browserAdapters.js", "extraBrowserAdapters.js", "exportCore.js", "exportTransport.js", "contentScript.js"]
         });
+        if (archive) {
+          const current = globalThis.AIChatGPTArchiveData.route((await chrome.tabs.get(tabId)).url);
+          if (!injection?.documentId || injection.documentId !== chatGptContext.documentId ||
+              current?.id !== archiveRoute.id) throw new Error("The selected ChatGPT document changed.");
+          const approved = await chrome.runtime.sendMessage({ action: "authorizeArchiveTransfer", tabId, documentId: injection.documentId,
+            id: archiveRoute.id, transferId: runId + ":" + tabId, pairing });
+          if (approved?.status !== "ok") throw new Error("The archive receiver did not authorize this document.");
+        }
 
         throwIfExportCancelled(signal);
 
@@ -1687,7 +1794,7 @@ async function runBatchExport(targetTabs, options, runId, signal) {
             transferId: runId + ":" + tabId,
             options: options,
             chatGptContext: chatGptContext,
-          }, (res) => {
+          }, archive ? { documentId: injection.documentId } : {}, (res) => {
             if (chrome.runtime.lastError) {
               finish(reject, new Error(chrome.runtime.lastError.message));
             } else {
@@ -1746,7 +1853,10 @@ async function runBatchExport(targetTabs, options, runId, signal) {
           const reportSaved = path => logProgress(missing
             ? `Saved ${path} with ${missing} missing media file(s).`
             : `Successfully downloaded: ${path}`, missing ? "error" : "success");
-          if (offscreenResponse && offscreenResponse.status === "success" && folderFiles && folderFiles.length) {
+          if (archive && offscreenResponse?.status === "success" && offscreenResponse.archived) {
+            logProgress("Saved the ChatGPT conversation in the local archive.", "success");
+            successfulExports++;
+          } else if (offscreenResponse && offscreenResponse.status === "success" && folderFiles && folderFiles.length) {
             // A chat with attachments becomes a folder in Downloads: its
             // Markdown plus media/. If a folder of that name already holds an
             // export of this chat, Chrome would rename the new Markdown

@@ -897,8 +897,23 @@
       throw new Error(endpoint + " returned HTTP " + response.status + detail);
     }
     try {
+      if (options.captureRaw?.maxRaw && response.body) {
+        const reader = response.body.getReader(), chunks = [];
+        let size = 0;
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > options.captureRaw.maxRaw) throw new Error("ChatGPT raw response exceeds the archive limit.");
+            chunks.push(value);
+          }
+          return JSON.parse(await new Blob(chunks).text());
+        } finally { await reader.cancel().catch(() => {}); }
+      }
       return await response.json();
     } catch (error) {
+      if (options.captureRaw && !(error instanceof SyntaxError)) throw error;
       throw new Error(endpoint + " returned invalid JSON");
     }
   }
@@ -916,6 +931,10 @@
     }
 
     const pagesNewestFirst = [initialPage.messages];
+    const raw = options.captureRaw ? [initialPage] : null;
+    let rawLength = raw ? JSON.stringify(initialPage).length : 0;
+    const maxRaw = options.captureRaw?.maxRaw || Infinity;
+    if (rawLength > maxRaw) throw new Error("ChatGPT raw history exceeds the archive limit.");
     let cursor = previousPageCursor(initialPage, initialEndpoint);
     const seenCursors = new Set();
 
@@ -937,6 +956,11 @@
         throw new Error(endpoint + " returned no messages array");
       }
       pagesNewestFirst.push(page.messages);
+      if (raw) {
+        rawLength += JSON.stringify(page).length;
+        if (rawLength > maxRaw) throw new Error("ChatGPT raw history exceeds the archive limit.");
+        raw.push(page);
+      }
       cursor = previousPageCursor(page, endpoint);
     }
 
@@ -948,6 +972,7 @@
       ),
       endpoint: initialEndpoint,
       pages: pagesNewestFirst.length,
+      raw,
     };
   }
 
@@ -967,6 +992,7 @@
         messages,
         pages: result.pages,
         source: "paginated",
+        ...(options.captureRaw ? { raw: { scope: "paginated_active_history", pages: result.raw } } : {}),
         gizmoId: result.conversation && result.conversation.gizmo_id || null,
         projectId:
           result.conversation && result.conversation.project_id ||
@@ -1001,6 +1027,7 @@
         messages,
         pages: 1,
         source: "complete-mapping-fallback",
+        ...(options.captureRaw ? { raw: { scope: "mapping_response", graph: conversation } } : {}),
         gizmoId: conversation && conversation.gizmo_id || null,
         projectId:
           conversation && conversation.project_id ||

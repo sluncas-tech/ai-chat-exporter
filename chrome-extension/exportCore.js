@@ -8,21 +8,38 @@ globalThis.AIChatExporterCore = (() => {
     }
     return blob;
   }
+  async function limitedMedia(response, maxBytes) {
+    const reader = response.body.getReader(), chunks = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) throw new Error("Attachment is larger than the archive limit.");
+        chunks.push(value);
+      }
+      return new Blob(chunks, { type: response.headers.get("content-type") || "" });
+    } finally { await reader.cancel().catch(() => {}); }
+  }
   // Fetch the original bytes first, even for blob URLs. Drawing a video to
   // a canvas would silently turn it into one still frame.
-  async function readPageMedia(item, doc, signal) {
+  async function readPageMedia(item, doc, signal, maxBytes) {
     let lastError;
     for (const url of [...new Set([item.url, item.fallbackUrl].filter(Boolean))]) {
       try {
-        const response = await fetch(url, { credentials: 'include', signal });
+        const response = maxBytes ? await fetch(url, {
+          credentials: new URL(url).origin === location.origin ? "same-origin" : "omit",
+          redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(60000)])
+        }) : await fetch(url, { credentials: 'include', signal });
         if (!response.ok) throw new Error("HTTP " + response.status);
-        return validateMedia(await response.blob(), item.kind);
+        return validateMedia(maxBytes ? await limitedMedia(response, maxBytes) : await response.blob(), item.kind);
       } catch (error) {
         if (signal?.aborted) throw error;
         lastError = error;
       }
     }
-    if (item.kind === 'image') {
+    if (!maxBytes && item.kind === 'image') {
       const img = Array.from(doc.querySelectorAll('img')).find(node =>
         node.naturalWidth && [node.currentSrc, node.src].some(src => src && (src === item.url || src === item.fallbackUrl)));
       if (img) {
@@ -105,5 +122,5 @@ globalThis.AIChatExporterCore = (() => {
     rewriteMedia(messages, aliases);
     return { savedMedia: unique, duplicates: aliases.size };
   }
-  return { zipLocalDate, stampZip, rewriteMedia, matchImageExtensions, deduplicateImages, validateMedia, readPageMedia };
+  return { zipLocalDate, stampZip, rewriteMedia, matchImageExtensions, deduplicateImages, validateMedia, readPageMedia, limitedMedia };
 })();

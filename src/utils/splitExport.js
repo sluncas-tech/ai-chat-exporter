@@ -13,7 +13,8 @@ const bytesOf = content => typeof content === "string" ? new TextEncoder().encod
 const json = value => JSON.stringify(value, null, 2) + "\n";
 
 export async function splitSessionFiles(session, options, loadAttachment, raw, signal, layout = {}) {
-  if (session.source !== "Codex" || (!(raw instanceof Blob) && !layout.rawEntry)) throw new Error("Split export requires a local Codex raw snapshot.");
+  const source = layout.rawEntry && session.source === "ChatGPT" ? "chatgpt" : "codex";
+  if ((source === "codex" && session.source !== "Codex") || (!(raw instanceof Blob) && !layout.rawEntry)) throw new Error("Split export requires a verified raw snapshot.");
   const stem = layout.stem ?? sanitizeFilename(session.title, "chat-export");
   let md = generateMarkdown(session, splitOptions(options));
   const files = [], entries = [], attachments = [], failures = [], images = new Map();
@@ -64,14 +65,15 @@ export async function splitSessionFiles(session, options, loadAttachment, raw, s
   if (layout.rawEntry) entries.push(layout.rawEntry);
   else await add(stem + ".jsonl", await raw.arrayBuffer(), "raw");
   await add(stem + ".metadata.json", json({
-    schema_version: 1, source: "codex", conversation_id: session.id || null, title: session.title,
+    schema_version: 1, source, conversation_id: session.id || null, title: session.title,
     created_at: session.startedAt || null, updated_at: session.endedAt || null, exported_at: new Date().toISOString(),
     message_count: session.messages.filter(m => m.blocks.some(b => b.type === "text" && b.text?.trim())).length,
     project_id: session.projectId ?? null, project_title: session.projectTitle ?? null,
-    project_status: session.projectStatus ?? "unknown", raw_format: "jsonl", exporter_version: VERSION,
-    export_formats: { markdown: true, raw_data: true }, history_status: "unknown",
-    history_basis: "discovered rollout pages", raw_parts: session.rawParts || [],
-    raw_normalization: "UTF-8 lines joined with LF", warnings: [...(session.warnings || []), ...failures]
+    project_status: session.projectStatus ?? "unknown", raw_format: source === "codex" ? "jsonl" : "json", exporter_version: VERSION,
+    export_formats: { markdown: true, raw_data: true },
+    ...(source === "codex" ? { history_status: "unknown", history_basis: "discovered rollout pages", raw_parts: session.rawParts || [],
+      raw_normalization: "UTF-8 lines joined with LF" } : session.history),
+    warnings: [...(session.warnings || []), ...failures]
   }), "metadata");
   files.sort((a, b) => Number(b.filename === stem + ".md") - Number(a.filename === stem + ".md"));
   files.push({ filename: "manifest.json", content: json({ schema_version: 1, files: entries, attachments }) });

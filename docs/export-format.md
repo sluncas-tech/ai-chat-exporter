@@ -1,6 +1,6 @@
 # Oddělený export konverzace a technických dat
 
-Stav k 2026-12-20. Rozdělený export a projektový archiv jsou dostupné v lokální aplikaci pro Codex. Části o dalších zdrojích popisují návrh.
+Rozdělený export a projektový archiv podporují Codex. ChatGPT podporuje projektový archiv z vybraných otevřených karet přes spárované rozšíření. [Použití, formát a přejímka ChatGPT](chatgpt-project-archive.md).
 
 ## Cíl a motivace
 
@@ -98,7 +98,7 @@ Přidat režim Markdown + raw data (oddělené technické údaje). Zachovat stá
 
 1. Lokální export: nejprve Codex, následně Claude Code a OpenCode. MD + původní data + metadata + manifest + přílohy. Samostatná vývojová větev.
 2. Windows: ověřit instalaci, spouštění, cesty a souběžný provoz s Codexem; případně přidat jednoduchý launcher. Server nesmí fungovat jako proxy ani měnit konfiguraci Codexu. Dosavadní audit ukazuje čtení indexu SQLite v režimu readOnly a lokální HTTP listener na 127.0.0.1; praktický test chybí.
-3. Webový ChatGPT: zachovat dostupná surová data před filtrováním, ověřit aktivní větev, stránkování a fallback.
+3. Webový ChatGPT: archiv z vybraných karet, dostupná raw historie před filtrováním, Markdown aktivní větve a bezpečný lokální přenos. [Přejímka a omezení](chatgpt-project-archive.md).
 4. Claude.ai a ostatní webové zdroje: audit dostupnosti dat, postupné rozšíření bez falešného příslibu úplnosti.
 
 ## Akceptační testy

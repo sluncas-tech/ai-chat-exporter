@@ -14,6 +14,7 @@ const json = value => JSON.stringify(value, null, 2) + "\n";
 const keyFor = (status, id) => JSON.stringify([status, id]);
 const contentHash = bytes => createHash("sha256").update(bytes).digest("hex");
 const buckets = { unassigned: "No project", unknown: "Unknown project" };
+const providers = { codex: { directory: "Codex", rawSuffix: ".jsonl" }, chatgpt: { directory: "ChatGPT", rawSuffix: ".json" } };
 
 async function readJson(filename) {
   await checkedFile(filename);
@@ -25,7 +26,7 @@ function insertUnique(map, key, value, kind) {
   map.set(key, value);
 }
 
-async function scanArchive(provider) {
+async function scanArchive(provider, kind) {
   const projects = new Map(), chats = new Map();
   for (const project of await readdir(provider, { withFileTypes: true })) {
     if (!project.isDirectory() || !validName(project.name)) continue;
@@ -39,11 +40,11 @@ async function scanArchive(provider) {
       if (error instanceof SyntaxError) continue; // An unrelated folder may use the same filename.
       throw error;
     }
-    if (marker?.source !== "codex") continue;
+    if (marker?.source !== kind) continue;
     const status = marker.project_status;
     if (marker.schema_version !== 1 || typeof marker.title !== "string" ||
         !(status === "assigned" ? typeof marker.project_id === "string" && marker.project_id : Object.hasOwn(buckets, status) && marker.project_id === null)) {
-      throw new Error("Invalid Codex project marker in the archive.");
+      throw new Error("Invalid project marker in the archive.");
     }
     const projectKey = keyFor(status, marker.project_id);
     insertUnique(projects, projectKey, { name: project.name, marker }, "project");
@@ -56,10 +57,10 @@ async function scanArchive(provider) {
       if (!metaNames.length) continue;
       if (metaNames.length !== 1) throw new Error("Ambiguous conversation metadata in the archive.");
       const meta = await readJson(path.join(chatPath, metaNames[0]));
-      if (meta?.source !== "codex") continue;
+      if (meta?.source !== kind) continue;
       if (meta.schema_version !== 1 || typeof meta.conversation_id !== "string" || !meta.conversation_id ||
-          keyFor(meta.project_status, meta.project_id) !== projectKey) throw new Error("Invalid Codex conversation metadata in the archive.");
-      insertUnique(chats, meta.conversation_id, { project: project.name, status, name: chat.name, dir: chatPath }, "conversation");
+          keyFor(meta.project_status, meta.project_id) !== projectKey) throw new Error("Invalid conversation metadata in the archive.");
+      insertUnique(chats, meta.conversation_id, { project: project.name, status, name: chat.name, dir: chatPath, meta }, "conversation");
     }
   }
   return { projects, chats };
@@ -76,7 +77,7 @@ function filePath(dir, relative) {
   return filename;
 }
 
-async function verifyFiles(dir, signal) {
+async function verifyFiles(dir, signal, rawSuffix) {
   const manifest = await readJson(path.join(dir, manifestName));
   if (manifest?.schema_version !== 1 || !Array.isArray(manifest.files) || !Array.isArray(manifest.attachments)) {
     throw new Error("Invalid archive manifest.");
@@ -113,7 +114,7 @@ async function verifyFiles(dir, signal) {
     return matches[0].path.slice(0, -suffix.length);
   };
   const stem = primary("conversation", ".md");
-  if (stem !== primary("raw", ".jsonl") || stem !== primary("metadata", ".metadata.json")) throw new Error("Archive primary filenames do not match.");
+  if (stem !== primary("raw", rawSuffix) || stem !== primary("metadata", ".metadata.json")) throw new Error("Archive primary filenames do not match.");
   for (const attachment of manifest.attachments) {
     if (!["saved", "retained", "unavailable"].includes(attachment.status) ||
         (attachment.status !== "unavailable" && !["image", "attachment"].includes(entries.get(attachment.path)?.role))) {
@@ -160,9 +161,9 @@ async function previousBytes(entry, old) {
   return bytes;
 }
 
-async function stageConversation({ stage, target, stem, old, source, options, signal }) {
-  const previous = old ? await verifyFiles(old.dir, signal) : null;
-  const rawEntry = await writeRawFile(stage, stem + ".jsonl", source.writeRaw, signal);
+async function stageConversation({ stage, target, stem, old, source, options, signal, rawSuffix }) {
+  const previous = old ? await verifyFiles(old.dir, signal, rawSuffix) : null;
+  const rawEntry = await writeRawFile(stage, stem + rawSuffix, source.writeRaw, signal);
   checkLength(path.join(target, stem + ".metadata.json"));
   const limit = Math.min(140, pathLimit - Math.max(stage.length, target.length) - "/images/".length);
   function attachmentName(prefix, name) {
@@ -221,7 +222,7 @@ async function stageConversation({ stage, target, stem, old, source, options, si
     await put(stage, file.filename, bytes);
   }
   await put(stage, manifestName, json(resultManifest));
-  await verifyFiles(stage, signal);
+  await verifyFiles(stage, signal, rawSuffix);
   return { failures: exported.failures, duplicates: exported.duplicates,
     recovered: resultManifest.attachments.filter(record => record.recovered).length };
 }
@@ -237,14 +238,16 @@ async function verifyRelocation(from, to, signal) {
   }
 }
 
-async function updateConversation(provider, source, options, signal) {
+async function updateConversation(provider, kind, source, options, signal) {
   const { session } = source;
-  const { projects, chats } = await scanArchive(provider);
+  const { directory, rawSuffix } = providers[kind];
+  const { projects, chats } = await scanArchive(provider, kind);
   const old = chats.get(session.id);
   if (old?.status === "assigned" && session.projectStatus === "unknown") {
     throw new Error("The current Codex project membership could not be verified. The archived chat stays in its existing project.");
   }
-  const marker = { schema_version: 1, source: "codex", project_id: session.projectId,
+  if (old && kind === "chatgpt") source.assertSafeUpdate(old.meta);
+  const marker = { schema_version: 1, source: kind, project_id: session.projectId,
     project_status: session.projectStatus, title: session.projectTitle ?? buckets[session.projectStatus] };
   const project = projects.get(keyFor(session.projectStatus, session.projectId));
   const projectLimit = Math.min(64, Math.floor((pathLimit - provider.length - 32) / 3));
@@ -267,7 +270,7 @@ async function updateConversation(provider, source, options, signal) {
   };
   try {
     await createDirectory(stage);
-    const result = await stageConversation({ stage, target, stem: chatName, old, source, options, signal });
+    const result = await stageConversation({ stage, target, stem: chatName, old, source, options, signal, rawSuffix });
     if (!priorProject) await createDirectory(stagedProject);
     const newMarker = path.join(priorProject ? workspace : stagedProject, projectMarker);
     await put(path.dirname(newMarker), projectMarker, json(marker));
@@ -291,7 +294,7 @@ async function updateConversation(provider, source, options, signal) {
     if (old) await move(old.project === project?.name ? path.join(targetProject, old.name) : old.dir, path.join(workspace, "old-chat"));
     await move(stage, target);
     committed = true; // Cancellation applies to the next chat.
-    return { ...result, workspace, saved: path.posix.join("Codex", projectName, chatName) + "/" };
+    return { ...result, workspace, saved: path.posix.join(directory, projectName, chatName) + "/" };
   } catch (error) {
     try { for (const rollback of undo.reverse()) await rollback(); }
     catch {
@@ -311,21 +314,27 @@ async function cleanWorkspace(dir) {
   await rm(dir, { recursive: true });
 }
 
-export async function saveProjectArchive({ root, codexHome, ids, options, signal, openSession }) {
+export async function projectArchiveDirectory(root, kind, codexHome) {
   if (typeof root !== "string" || !path.isAbsolute(root) || root.split(/[\\/]/).includes("..") ||
       (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(root)) || root.includes("\0")) throw new Error("Enter an absolute path to an existing local archive folder.");
-  if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id || id.length > 200) ||
-      new Set(ids).size !== ids.length) throw new Error("Choose a list of distinct Codex chats.");
   const archive = path.resolve(root);
   await checkDirectory(archive);
   const defaultHome = path.join(homedir(), ".codex");
-  const sourceRoots = [await realpath(codexHome), defaultHome];
+  const sourceRoots = [defaultHome];
+  if (codexHome && await inspect(codexHome)) sourceRoots.push(await realpath(codexHome));
   if (await inspect(defaultHome)) sourceRoots.push(await realpath(defaultHome));
-  const provider = path.join(archive, "Codex");
+  const provider = path.join(archive, providers[kind].directory);
   if (sourceRoots.some(source => inside(source, provider) || inside(provider, source))) {
     throw new Error("Choose an archive folder outside Codex's own storage.");
   }
   if (provider.length > 170) throw new Error("Choose an archive folder with a shorter path.");
+  return provider;
+}
+
+export async function saveProjectArchive({ root, codexHome, ids, options, signal, openSession, kind = "codex", workspaceId }) {
+  if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id || id.length > 200) ||
+      new Set(ids).size !== ids.length) throw new Error("Choose a list of distinct chats.");
+  const provider = await projectArchiveDirectory(root, kind, codexHome);
   signal.throwIfAborted();
   if (!await inspect(provider)) await createDirectory(provider);
   await checkDirectory(provider);
@@ -339,10 +348,21 @@ export async function saveProjectArchive({ root, codexHome, ids, options, signal
   const result = { saved: [], failures: [], warnings: [], duplicates: 0, recovered: 0 };
   let keepLock = false;
   try {
+    if (kind === "chatgpt") {
+      const marker = path.join(provider, "_workspace.json");
+      if (await inspect(marker)) {
+        const saved = await readJson(marker);
+        if (saved.schema_version !== 1 || saved.workspace !== workspaceId) throw new Error("This ChatGPT archive belongs to another workspace.");
+      } else {
+        const contents = await readdir(provider);
+        if (contents.some(name => name !== ".archive-lock")) throw new Error("An existing ChatGPT folder has no verified workspace.");
+        await put(provider, "_workspace.json", json({ schema_version: 1, workspace: workspaceId }));
+      }
+    }
     for (const id of ids) {
       signal.throwIfAborted();
       try {
-        const updated = await updateConversation(provider, await openSession(id), options, signal);
+        const updated = await updateConversation(provider, kind, await openSession(id), options, signal);
         result.saved.push(updated.saved);
         result.failures.push(...updated.failures);
         result.duplicates += updated.duplicates;

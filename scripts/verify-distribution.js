@@ -15,7 +15,8 @@ for (const name of downloads) {
   const included = await zip.file(prefix + "dist/downloads/" + name).async("nodebuffer");
   assert.ok(included.equals(await readFile(path.join("dist/downloads", name))), name + " differs from the site");
 }
-for (const name of ["src/appConfig.js", "src/utils/splitExport.js", "src/utils/download.js", "src/generators/markdown.js", "server/start.js", "server/localSessions.js", "server/projectArchive.js", "server/archivePaths.js", "server/codexIndex.js", "server/codexDesktopProjects.js", "dist/index.html", "dist/build-info.json"]) {
+for (const name of ["src/appConfig.js", "src/utils/splitExport.js", "src/utils/download.js", "src/generators/markdown.js", "server/start.js", "server/localSessions.js", "server/projectArchive.js", "server/archivePaths.js", "server/codexIndex.js", "server/codexDesktopProjects.js", "server/chatgptArchive.js", "server/chatgptArchiveApi.js",
+  "chrome-extension/chatgptArchiveData.js", "chrome-extension/chatgptConversation.js", "dist/index.html", "dist/build-info.json"]) {
   assert.ok((await zip.file(prefix + name).async("nodebuffer")).equals(await readFile(name)), "Stale file: " + name);
 }
 const extension = await JSZip.loadAsync(await readFile("dist/downloads/ai-chat-exporter-extension.zip"), { checkCRC32: true });
