@@ -226,10 +226,10 @@ function exportSaver(downloadsDir) {
     }
     const parts = relative.split("/");
     if (!safeName(folder) || !parts.length || parts.length > 2 || parts.some(part => !safeName(part)) ||
-        (parts.length === 2 && parts[0] !== "media")) throw new Error("Invalid export path.");
+        (parts.length === 2 && !["media", "images", "files"].includes(parts[0]))) throw new Error("Invalid export path.");
     const name = params.get("into") === "1" ? folder : await freshFolder(dir, folder);
     if (!created.has(path.join(dir, name))) throw new Error("This export folder was not created by the local app.");
-    if (parts.length === 2) await mkdir(path.join(dir, name, "media"), { recursive: true });
+    if (parts.length === 2) await mkdir(path.join(dir, name, parts[0]), { recursive: true });
     const target = path.join(dir, name, ...parts);
     if (!target.startsWith(path.join(dir, name) + path.sep)) throw new Error("Invalid export path.");
     const handle = await openFile(target, "wx");
