@@ -18,6 +18,7 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
   const claude = createClaudeSessions(claudeHome);
   const attachmentLists = new Map();
   const inlineAttachments = new Map();
+  const rawSnapshots = new Map();
   async function database(fn) {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(path.join(openCodeHome, "opencode.db"), { readOnly: true });
@@ -137,11 +138,16 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
     const file = files.get(id);
     if (!file) throw new Error("Scan sessions again before opening this session.");
     const parser = createCodexParser({ fileName: path.basename(file.parts[0].filename).replace(/\.zst$/, ""), title: file.title, storeAttachment: keep });
+    const snapshot = [];
     for (const part of file.parts) {
       const resolved = await realpath(part.filename);
       if (!resolved.startsWith(part.root + path.sep)) throw new Error("Session path is outside its storage folder.");
+      const before = await stat(resolved);
       await forEachLine(resolved, line => { parser.push(line); });
+      const after = await stat(resolved);
+      snapshot.push({ resolved, name: path.basename(resolved), size: before.size, mtimeMs: before.mtimeMs, stable: before.size === after.size && before.mtimeMs === after.mtimeMs });
     }
+    rawSnapshots.set(id, snapshot);
     return parser.finish();
   }
   async function open(source, id) {
@@ -152,6 +158,7 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
     session.attachments = (session.attachments || []).map(record => inline.keep(record));
     attachmentLists.set(source + ":" + id, session.attachments);
     inlineAttachments.set(source + ":" + id, inline.stored);
+    if (source === "codex") session.rawParts = rawSnapshots.get(id)?.map(({ name, size }) => ({ name, size }));
     return session;
   }
   async function attachment(source, id, index) {
@@ -167,7 +174,23 @@ export function createLocalSessions({ claudeHome = process.env.CLAUDE_CONFIG_DIR
     if (!(await stat(filename)).isFile()) throw new Error("Attachment is not a file.");
     return { bytes: await readFile(filename), type: entry.mime || "application/octet-stream" };
   }
-  return { list, get: open, attachment };
+  async function raw(source, id, write) {
+    if (source !== "codex") throw new Error("Raw export is only supported for Codex.");
+    const snapshot = rawSnapshots.get(id);
+    if (!snapshot) throw new Error("Open the session before exporting raw data.");
+    const check = async part => {
+      const current = await stat(part.resolved);
+      if (!part.stable || current.size !== part.size || current.mtimeMs !== part.mtimeMs ||
+          await realpath(part.resolved) !== part.resolved) throw new Error("Session changed during export. Retry when Codex is idle.");
+    };
+    for (const part of snapshot) await check(part);
+    for (const part of snapshot) {
+      await forEachLine(part.resolved, async line => { await write(line + "\n"); });
+      await check(part);
+    }
+    return snapshot.map(({ name, size }) => ({ name, size }));
+  }
+  return { list, get: open, attachment, raw };
 }
 
 // True when a rollout holds at least one user or assistant message. Stops at
@@ -226,10 +249,10 @@ function exportSaver(downloadsDir) {
     }
     const parts = relative.split("/");
     if (!safeName(folder) || !parts.length || parts.length > 2 || parts.some(part => !safeName(part)) ||
-        (parts.length === 2 && parts[0] !== "media")) throw new Error("Invalid export path.");
+        (parts.length === 2 && !["media", "images", "files"].includes(parts[0]))) throw new Error("Invalid export path.");
     const name = params.get("into") === "1" ? folder : await freshFolder(dir, folder);
     if (!created.has(path.join(dir, name))) throw new Error("This export folder was not created by the local app.");
-    if (parts.length === 2) await mkdir(path.join(dir, name, "media"), { recursive: true });
+    if (parts.length === 2) await mkdir(path.join(dir, name, parts[0]), { recursive: true });
     const target = path.join(dir, name, ...parts);
     if (!target.startsWith(path.join(dir, name) + path.sep)) throw new Error("Invalid export path.");
     const handle = await openFile(target, "wx");
@@ -260,6 +283,16 @@ export function localSessionsMiddleware(store = createLocalSessions(), { downloa
       const source = url.searchParams.get("source");
       requireSource(source);
       const id = url.searchParams.get("id");
+      if (url.searchParams.has("raw")) {
+        if (!id) throw new Error("Missing session ID.");
+        res.setHeader("Content-Type", "application/x-ndjson");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        await store.raw(source, id, async chunk => {
+          if (res.destroyed) throw new Error("Export cancelled.");
+          await new Promise((resolve, reject) => res.write(chunk, error => error ? reject(error) : resolve()));
+        });
+        return res.end();
+      }
       if (url.searchParams.has("attachment")) {
         const index = url.searchParams.get("attachment");
         if (!id || !/^\d+$/.test(index)) throw new Error("Invalid attachment request.");
@@ -270,8 +303,10 @@ export function localSessionsMiddleware(store = createLocalSessions(), { downloa
       }
       res.end(JSON.stringify(id ? await store.get(source, id) : await store.list(source)));
     } catch (error) {
+      if (res.headersSent) { res.destroy(error); return; }
+      res.setHeader("Content-Type", "application/json");
       res.statusCode = 400;
-      res.end(JSON.stringify({ error: error.code === "ENOENT" ? "No local session storage found for this source." : error.message }));
+      res.end(JSON.stringify({ error: error.code === "ENOENT" ? `Local file or directory not found: ${error.path || error.message} (${error.syscall || "filesystem"})` : error.message }));
     }
   };
 }

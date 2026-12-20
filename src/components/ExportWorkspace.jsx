@@ -11,6 +11,7 @@ import { renderMarkdown as markdownToHtml } from "../utils/markdownRender.js";
 import { getAllFilesFromDrop } from "../utils/files.js";
 import { BatchReview } from "./BatchReview.jsx";
 import { sessionFiles } from "../utils/sessionExport.js";
+import { splitOptions, splitSessionFiles } from "../utils/splitExport.js";
 
 export function ExportWorkspace({ source }) {
   const [sessions, setSessions] = useState([]);
@@ -33,7 +34,7 @@ export function ExportWorkspace({ source }) {
     const defaults = { includeThinking: true, includeTools: true, includeResults: true, frontmatter: false, truncateChars: 0, attachmentFolder: source !== "codex" };
     try {
       const saved = JSON.parse(localStorage.getItem(optionsKey) || "{}");
-      for (const key of ["repliesOnly", "includeThinking", "includeTools", "includeResults", "frontmatter", "attachmentFolder"]) {
+      for (const key of ["splitExport", "repliesOnly", "includeThinking", "includeTools", "includeResults", "frontmatter", "attachmentFolder"]) {
         if (typeof saved[key] === "boolean") defaults[key] = saved[key];
       }
     } catch { /* Private browsing or a damaged value: use the defaults. */ }
@@ -48,6 +49,7 @@ export function ExportWorkspace({ source }) {
   const folder = useRef(null);
   const controller = useRef(null);
   const local = location.hostname === "127.0.0.1";
+  const split = local && source === "codex" && !!options.splitExport;
   const name = SOURCE_NAMES[source];
   const extension = source === "opencode" ? ".json" : ".jsonl";
   async function request(id, signal) {
@@ -139,7 +141,8 @@ export function ExportWorkspace({ source }) {
       for (const [position, item] of snapshot.entries()) {
         const session = item.parsed || await request(item.id, signal);
         signal.throwIfAborted();
-        const result = await sessionFiles(session, options, async (attachment, index, signal) => {
+        if (split && item.parsed) throw new Error("Split export requires automatic local discovery, not manual imports.");
+        const loadAttachment = async (attachment, index, signal) => {
           let url = attachment.url;
           const headers = {};
           // file: paths and local: inline data are both held by the local app.
@@ -151,7 +154,13 @@ export function ExportWorkspace({ source }) {
           const response = await fetch(url, { headers, signal, credentials: "omit" });
           if (!response.ok) throw new Error(`File could not be read (HTTP ${response.status})`);
           return response.blob();
-        }, signal);
+        };
+        let result;
+        if (split) {
+          const response = await fetch(`/api/local-sessions?${new URLSearchParams({ source, id: item.id, raw: "1" })}`, { headers: { "X-AI-Exporter": "local-sessions" }, signal });
+          if (!response.ok || !response.headers.get("content-type")?.includes("application/x-ndjson")) throw new Error("Could not read raw Codex snapshot. Retry when Codex is idle.");
+          result = await splitSessionFiles(session, options, loadAttachment, await response.blob(), signal);
+        } else result = await sessionFiles(session, options, loadAttachment, signal);
         failures.push(...result.failures); duplicates += result.duplicates;
         const title = sanitizeFilename(session.title, "conversation");
         chatTitles.push(title);
@@ -205,13 +214,14 @@ export function ExportWorkspace({ source }) {
       </>}
     </section>
     <details className="panel advanced"><summary>Export options <span>Full text included by default</span></summary><div className="option-grid">
-      {[['repliesOnly', 'AI replies only (exclude your messages)'], ['includeThinking', 'Include saved reasoning'], ['includeTools', 'Include tool calls (what the AI ran)'], ['includeResults', 'Include tool results (files and output the tools returned)'], ['frontmatter', 'Add a metadata header'], ['attachmentFolder', 'Save attachments in a folder with the chat']].map(([key, label]) => <label key={key}><input type="checkbox" checked={!!options[key]} disabled={!!busy} onChange={e => changeOption(key, e.target.checked)} />{label}</label>)}
-    </div><p className="fine-print">Message text and tool output are never shortened by the exporter. With the attachment folder off, each chat saves as one .md file and its attachments are named in place. Tool results hold the full text of files and earlier chats the AI read; turn them off to keep only what was said. These choices are remembered for each kind of chat.</p></details>
+      {local && source === "codex" && <label><input type="checkbox" checked={split} disabled={!!busy} onChange={e => changeOption("splitExport", e.target.checked)} />Markdown + raw JSONL (separate technical data)</label>}
+      {[['repliesOnly', 'AI replies only (exclude your messages)'], ['includeThinking', 'Include saved reasoning'], ['includeTools', 'Include tool calls (what the AI ran)'], ['includeResults', 'Include tool results (files and output the tools returned)'], ['frontmatter', 'Add a metadata header'], ['attachmentFolder', 'Save attachments in a folder with the chat']].map(([key, label]) => <label key={key}><input type="checkbox" checked={!!(split ? splitOptions(options) : options)[key]} disabled={!!busy || (split && key !== "frontmatter")} onChange={e => changeOption(key, e.target.checked)} />{label}</label>)}
+    </div>{split && <p className="fine-print">Raw JSONL includes private conversation and tool data, potentially including secrets. Keep exports private. Automatic local discovery only; very large exports may require substantial memory.</p>}<p className="fine-print">Message text and tool output are never shortened by the exporter. With the attachment folder off, each chat saves as one .md file and its attachments are named in place. Tool results hold the full text of files and earlier chats the AI read; turn them off to keep only what was said. These choices are remembered for each kind of chat.</p></details>
     {(error || notice || busy) && <div className={`status-message ${error ? "error" : ""}`} role="status">{error || busy || notice}{busy && <button className="text-link" onClick={() => controller.current?.abort()}>Cancel</button>}</div>}
-    <div className="export-bar"><div><span className="eyebrow">3 · Export</span><strong>{picks.length ? `${picks.length} chat${picks.length === 1 ? "" : "s"} selected` : "Choose chats to export"}</strong><small>Markdown opens in any text editor and can be uploaded to an AI.</small></div><button className="button" disabled={!picks.length || !!busy} onClick={() => picks.length > 1 ? setReview([...picks]) : exportSessions([...picks])}>{picks.length > 1 ? "Review batch export →" : "Export Markdown ↓"}</button></div>
+    <div className="export-bar"><div><span className="eyebrow">3 · Export</span><strong>{picks.length ? `${picks.length} chat${picks.length === 1 ? "" : "s"} selected` : "Choose chats to export"}</strong><small>Markdown opens in any text editor and can be uploaded to an AI.</small></div><button className="button" disabled={!picks.length || !!busy} onClick={() => picks.length > 1 ? setReview([...picks]) : exportSessions([...picks])}>{picks.length > 1 ? "Review batch export →" : split ? "Export Markdown + JSONL ↓" : "Export Markdown ↓"}</button></div>
     </>}
     <div className="manual-import"><button className="text-link" disabled={!!busy} aria-expanded={manualImport} onClick={() => setManualImport(!manualImport)}>{manualImport ? "Hide manual file import" : "Advanced: import files manually"}</button>{manualImport && <p className="fine-print">For backups and files from another computer. This is not the normal way to find your saved chats.{local && <button className="text-link" onClick={() => picker.current.click()}> Choose export files</button>}</p>}</div>
-    {preview && <section className="panel"><div className="section-header"><h2>{preview.title}</h2><button className="text-link" onClick={() => setPreview(null)}>Close preview</button></div><div className="markdown-body preview-content" dangerouslySetInnerHTML={{ __html: markdownToHtml(generateMarkdown(preview, options)) }} /></section>}
+    {preview && <section className="panel"><div className="section-header"><h2>{preview.title}</h2><button className="text-link" onClick={() => setPreview(null)}>Close preview</button></div><div className="markdown-body preview-content" dangerouslySetInnerHTML={{ __html: markdownToHtml(generateMarkdown(preview, split ? splitOptions(options) : options)) }} /></section>}
     {review && <BatchReview sessions={review} onClose={() => setReview(null)} onConfirm={() => exportSessions(review)} />}
   </>;
 }

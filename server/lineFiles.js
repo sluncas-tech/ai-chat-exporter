@@ -18,7 +18,7 @@ export async function forEachLine(filename, visit) {
   input.setEncoding("utf8");
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
-      if (visit(line) === false) break;
+      if (await visit(line) === false) break;
     }
   } finally {
     input.destroy();
