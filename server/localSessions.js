@@ -306,7 +306,7 @@ export function localSessionsMiddleware(store = createLocalSessions(), { downloa
       if (res.headersSent) { res.destroy(error); return; }
       res.setHeader("Content-Type", "application/json");
       res.statusCode = 400;
-      res.end(JSON.stringify({ error: error.code === "ENOENT" ? "No local session storage found for this source." : error.message }));
+      res.end(JSON.stringify({ error: error.code === "ENOENT" ? `Local file or directory not found: ${error.path || error.message} (${error.syscall || "filesystem"})` : error.message }));
     }
   };
 }
