@@ -119,3 +119,16 @@ Přidat režim Markdown + raw data (oddělené technické údaje). Zachovat stá
 - Praktické ověření velkých exportů a Windows.
 - Licence: v dosud prozkoumaném stromu nebyl nalezen LICENSE. Vyjasnit oprávnění k úpravám a distribuci před publikováním upravené verze.
 - Návrh není implementace; žádné testy zatím nebyly spuštěny. Pro testy používat anonymizované nebo syntetické vzorky.
+
+
+## Druhá etapa: správa lokálního archivu podle projektů
+
+Audit Windows 2026-12-20: state_5.sqlite obsahuje projects(id, name, metadata, position, created_at_ms, updated_at_ms), threads.project_id s FK na projects.id (ON DELETE SET NULL) a project_roots(project_id, position, path). Praktický test přejmenování AITokenLab a návratu původního názvu potvrdil zachování ID. Projekt identifikovat podle ID, nikoli názvu či cwd. Starší schémata bez těchto tabulek ponechat v původním režimu; neznámou příslušnost nezaměňovat za potvrzené NULL.
+
+Cílová struktura: nastavitelný kořen archivu / poskytovatel / projekt / konverzace. Projekt má _project.json se source, project_id, title a verzí schématu. Metadata konverzace doplnit o project_id a project_title. Zachovat Unicode a diakritiku, ošetřit nepovolené znaky Windows, rezervované názvy, délku cest a kolize bez ohledu na velikost písmen.
+
+Při opakovaném exportu vyhledat projekt a konverzaci podle ID v metadatech. Přejmenování projektu nebo konverzace promítnout do cest, přesun konverzace do jiného projektu řešit podle jejího ID. Aktualizovat manifest a relativní odkazy při změně názvů souborů. Při kolizi s cizím adresářem nepřepisovat; zvolit bezpečný odlišný název. Neodstraňovat archiv při smazání zdroje. Aktualizaci nejprve připravit a ověřit, zachovat dříve získané přílohy i při jejich pozdější nedostupnosti; při chybě ponechat původní archiv. Nejednoznačné či duplicitní identifikátory hlásit, nikoli automaticky slučovat. Existující exporty mimo nový kořen automaticky nepřesouvat.
+
+Kořen archivu uživatelsky nastavitelný a zapamatovaný. Způsob výběru adresáře a bezpečné transakční aktualizace upřesnit před implementací. Pouze čtení databáze Codexu. Starší globální JSON obsahuje legacy projektové vazby; jeho podporu zatím odložit. Tabulku thread_attachments prozkoumat samostatně, obsah zatím neověřen.
+
+Praktické výsledky první etapy: uživatel potvrdil testy, lint, build, dávkový export a čitelný MD na Windows; vzorek přibližně 90 kB MD a 23 MB JSONL. Některé dočasné obrázky ze schránky nedostupné i v Codexu. Evidence těchto příloh v manifestu dosud neověřena. Přechodná chyba načítání zmizela po restartu; příčina nepotvrzena. Druhá etapa zatím návrh, bez změn aplikačního kódu.
