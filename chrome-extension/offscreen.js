@@ -127,18 +127,19 @@ const workerSender = sender => sender.id === chrome.runtime.id && !sender.tab &&
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === "authorizeArchiveTransfer") {
     if (!workerSender(sender)) return false;
-    archiveTransfer = { tabId: request.tabId, documentId: request.documentId, id: request.id, transferId: request.transferId, pairing: request.pairing, size: 0 };
+    if (activePackaging?.archive) activePackaging.controller.abort();
+    transfers.clear();
+    archiveTransfer = { tabId: request.tabId, documentId: request.documentId, id: request.id, origin: request.origin,
+      runId: request.runId, transferId: request.transferId, pairing: request.pairing, size: 0 };
     sendResponse({ status: "ok" });
     return true;
   }
   if (request.action === "exportTransfer") {
     try {
-      if (archiveTransfer) {
-        const allowed = sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id === archiveTransfer.tabId &&
-          sender.documentId === archiveTransfer.documentId && globalThis.AIChatGPTArchiveData.route(sender.url)?.id === archiveTransfer.id &&
-          request.transferId === archiveTransfer.transferId;
-        if (!allowed) throw new Error("Archive transfer sender did not match the selected document.");
-        archiveTransfer.size += request.chunk?.length || 0;
+      if (archiveTransfer || activePackaging?.archive || request.archive === true) {
+        const mismatch = globalThis.AIChatGPTArchiveData.archiveSenderMismatch(sender, request, archiveTransfer, chrome.runtime.id);
+        if (mismatch) throw new Error("Archive transfer sender did not match the selected document (" + mismatch + ").");
+        archiveTransfer.size += typeof request.chunk === "string" ? request.chunk.length : 0;
         if (archiveTransfer.size > globalThis.AIChatGPTArchiveData.limits.payload) throw new Error("ChatGPT archive transfer exceeds its size limit.");
       }
       transfers.receive(request);
@@ -148,6 +149,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
   if (request.action === "cancelOffscreenExport") {
+    const archiveRun = archiveTransfer?.runId ?? (activePackaging?.archive ? activePackaging.runId : undefined);
+    if (archiveRun !== undefined) {
+      if (!workerSender(sender) || request.runId !== archiveRun) return false;
+      archiveTransfer = undefined;
+      transfers.clear();
+    }
     const matchesActiveRun = activePackaging && (
       request.runId === undefined || request.runId === activePackaging.runId
     );
@@ -160,12 +167,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === "zipAndDownload") {
     const archive = request.options?.archive === true;
-    if ((archive || archiveTransfer) && (!archive || !workerSender(sender) || archiveTransfer?.transferId !== request.transferId)) return false;
+    const approved = archiveTransfer;
+    if (archive || approved || activePackaging?.archive) {
+      if (!archive || !workerSender(sender)) return false;
+      if (!approved || approved.runId !== request.runId || approved.transferId !== request.transferId) {
+        sendResponse({ status: "error", error: "ChatGPT archive packaging was not authorized for this run." });
+        return true;
+      }
+      archiveTransfer = undefined;
+    }
     if (activePackaging && !activePackaging.controller.signal.aborted) {
       activePackaging.controller.abort();
     }
     const packaging = {
-      runId: request.runId,
+      archive, runId: request.runId,
       controller: new AbortController(),
     };
     activePackaging = packaging;
@@ -173,8 +188,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     Promise.resolve().then(() => {
       const data = request.transferId ? transfers.take(request.transferId) : request.data;
       if (data && /^https?:\/\//.test(request.sourceUrl || "")) data.sourceUrl = request.sourceUrl;
-      if (archive && data?.archive?.id !== archiveTransfer.id) throw new Error("Archive conversation ID does not match the selected tab.");
-      return processSessionDownload(data, request.options, packaging.controller.signal, archive ? archiveTransfer.pairing : null);
+      if (archive && data?.archive?.id !== approved.id) throw new Error("Archive conversation ID does not match the selected tab.");
+      return processSessionDownload(data, request.options, packaging.controller.signal, archive ? approved.pairing : null);
     })
       .then(resData => {
         throwIfPackagingCancelled(packaging.controller.signal);
@@ -200,7 +215,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       })
       .finally(() => {
         if (activePackaging === packaging) activePackaging = null;
-        if (archive && archiveTransfer?.transferId === request.transferId) archiveTransfer = undefined;
+
       });
     return true; // Keep message channel open for async response
   }

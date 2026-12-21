@@ -113,7 +113,8 @@
             result.archive = chain.archive;
           }
           const transferred = await globalThis.AIChatExporterTransport.send(result, request.transferId,
-            payload => chrome.runtime.sendMessage(payload),
+            payload => chrome.runtime.sendMessage(request.options?.archive
+              ? { ...payload, archive: true, runId: context.runId } : payload),
             () => { if (exportCancelled) throw new Error("Export cancelled."); });
           stopKeepAlive();
           sendResponse({ status: "success", ...transferred });

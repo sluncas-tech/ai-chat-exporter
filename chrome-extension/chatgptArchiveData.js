@@ -161,8 +161,24 @@ globalThis.AIChatGPTArchiveData = (() => {
           parsed.port || parsed.username || parsed.password) return null;
       const match = parsed.pathname.match(/^\/(?:g\/([^/]+)\/)?c\/([^/]+)\/?$/);
       if (!match || !conversationId(match[2])) return null;
-      return { id: match[2], project: (match[1]?.match(/^(g-p-[a-f0-9]{32})(?:-|$)/i) || [])[1] || null };
+      return { id: match[2], origin: parsed.origin, project: (match[1]?.match(/^(g-p-[a-f0-9]{32})(?:-|$)/i) || [])[1] || null };
     } catch { return null; }
+  }
+
+  function archiveSenderMismatch(sender, request, approved, extensionId) {
+    if (!approved) return "no_authorization";
+    if (request.archive !== true || request.runId !== approved.runId || request.transferId !== approved.transferId) return "run";
+    if (sender.id !== extensionId) return "extension";
+    if (sender.tab?.id !== approved.tabId) return "tab";
+    if (sender.frameId !== 0) return "frame";
+    if (!approved.documentId || sender.documentId !== approved.documentId) return "document";
+    if (sender.documentLifecycle !== "active") return "lifecycle";
+    if (sender.origin !== approved.origin) return "origin";
+    // Chrome can keep sender.url at the document's initial URL after
+    // pushState/replaceState. The tab snapshot carries its current route.
+    const current = route(sender.tab.url);
+    if (!current || current.origin !== approved.origin || current.id !== approved.id) return "conversation";
+    return null;
   }
 
   function assetUrl(value, pageOrigin) {
@@ -176,5 +192,5 @@ globalThis.AIChatGPTArchiveData = (() => {
     } catch { return false; }
   }
 
-  return { limits, cleanText, redact, projectHistory, projectFor, lookupSidebarProject, route, conversationId, projectId, digest, assetUrl };
+  return { limits, cleanText, redact, projectHistory, projectFor, lookupSidebarProject, route, archiveSenderMismatch, conversationId, projectId, digest, assetUrl };
 })();

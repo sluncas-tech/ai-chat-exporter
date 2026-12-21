@@ -1522,6 +1522,26 @@ function revokeOffscreenUrl(url) {
   });
 }
 
+async function verifyArchiveDocument(tabId, selected, documentId, runId, signal) {
+  throwIfExportCancelled(signal);
+  let live;
+  try {
+    [live] = await chrome.scripting.executeScript({ target: { tabId }, func: () => location.href });
+  } catch {
+    throwIfExportCancelled(signal);
+    throw new Error("ChatGPT archive document check failed (document_unavailable).");
+  }
+  throwIfExportCancelled(signal);
+  if (activeExportRunId !== runId) throw new Error("ChatGPT archive document check failed (run).");
+  if (!documentId || live?.frameId !== 0 || live.documentId !== documentId) {
+    throw new Error("ChatGPT archive document check failed (document).");
+  }
+  const route = globalThis.AIChatGPTArchiveData.route(live.result);
+  if (route?.origin !== selected.origin || route.id !== selected.id) {
+    throw new Error("ChatGPT archive document check failed (conversation).");
+  }
+}
+
 async function runBatchExport(targetTabs, options, runId, signal) {
   logProgress(`Starting ${targetTabs.length > 1 ? "batch " : ""}export of ${targetTabs.length} chat(s) in background...`, "info");
   let successfulExports = 0;
@@ -1557,7 +1577,8 @@ async function runBatchExport(targetTabs, options, runId, signal) {
         let tabObj = await chrome.tabs.get(tabId);
         const archive = options?.archive === true;
         const archiveRoute = archive ? globalThis.AIChatGPTArchiveData.route(tabObj.url) : null;
-        if (archive && (!archiveRoute || archiveRoute.id !== globalThis.AIChatGPTArchiveData.route(discoveredUrl)?.id)) {
+        const selected = archive ? globalThis.AIChatGPTArchiveData.route(discoveredUrl) : null;
+        if (archive && (!archiveRoute || archiveRoute.id !== selected?.id || archiveRoute.origin !== selected.origin)) {
           throw new Error("The selected ChatGPT tab changed or has no stable conversation ID.");
         }
         throwIfExportCancelled(signal);
@@ -1722,11 +1743,12 @@ async function runBatchExport(targetTabs, options, runId, signal) {
           files: ["chatgptArchiveData.js", "chatgptConversation.js", "browserAdapters.js", "extraBrowserAdapters.js", "exportCore.js", "exportTransport.js", "contentScript.js"]
         });
         if (archive) {
-          const current = globalThis.AIChatGPTArchiveData.route((await chrome.tabs.get(tabId)).url);
-          if (!injection?.documentId || injection.documentId !== chatGptContext.documentId ||
-              current?.id !== archiveRoute.id) throw new Error("The selected ChatGPT document changed.");
+          if (!injection?.documentId || injection.documentId !== chatGptContext.documentId) {
+            throw new Error("ChatGPT archive document check failed (document).");
+          }
+          await verifyArchiveDocument(tabId, archiveRoute, injection.documentId, runId, signal);
           const approved = await chrome.runtime.sendMessage({ action: "authorizeArchiveTransfer", tabId, documentId: injection.documentId,
-            id: archiveRoute.id, transferId: runId + ":" + tabId, pairing });
+            id: archiveRoute.id, origin: archiveRoute.origin, runId, transferId: runId + ":" + tabId, pairing });
           if (approved?.status !== "ok") throw new Error("The archive receiver did not authorize this document.");
         }
 
@@ -1784,6 +1806,10 @@ async function runBatchExport(targetTabs, options, runId, signal) {
         if (response && response.status === "success") {
 
           throwIfExportCancelled(signal);
+          if (archive) {
+            if (response.transferId !== runId + ":" + tabId) throw new Error("ChatGPT archive document check failed (run).");
+            await verifyArchiveDocument(tabId, archiveRoute, injection.documentId, runId, signal);
+          }
 
           logProgress(`Delegating file compile to offscreen document...`, "info");
           const offscreenResponse = await new Promise((resolve, reject) => {
