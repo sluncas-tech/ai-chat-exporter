@@ -1,0 +1,8 @@
+{
+  "name": "chatgpt-auto-archive-poc",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "playwright": "1.66.1"
+  }
+}
