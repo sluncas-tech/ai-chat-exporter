@@ -72,7 +72,9 @@ export async function splitSessionFiles(session, options, loadAttachment, raw, s
     project_status: session.projectStatus ?? "unknown", raw_format: source === "codex" ? "jsonl" : "json", exporter_version: VERSION,
     export_formats: { markdown: true, raw_data: true },
     ...(source === "codex" ? { history_status: "unknown", history_basis: "discovered rollout pages", raw_parts: session.rawParts || [],
-      raw_normalization: "UTF-8 lines joined with LF" } : session.history),
+      raw_normalization: "UTF-8 lines joined with LF" } : {
+      ...session.history, observed_project_id: session.observedProjectId, project_resolution: session.projectResolution
+    }),
     warnings: [...(session.warnings || []), ...failures]
   }), "metadata");
   files.sort((a, b) => Number(b.filename === stem + ".md") - Number(a.filename === stem + ".md"));

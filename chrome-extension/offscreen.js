@@ -185,7 +185,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           folder: resData.folder,
           missingMedia: resData.missingMedia,
           files: resData.files,
-          archived: resData.archived
+          archived: resData.archived,
+          projectDiagnostic: resData.projectDiagnostic
         });
       })
       .catch(err => {
@@ -360,11 +361,11 @@ async function processSessionDownload(data, options, signal, pairing) {
       attachments.push({ label: archive.cleanText(item.label || "attachment").slice(0, 512), identity, image: item.image === true,
         mime: blob?.type || item.mime || "", data: base64 });
     }
-    const { id, workspace, routeProject, projectTitle, raw } = data.archive;
-    const result = await connection.upload({ id, workspace, routeProject, projectTitle: projectTitle && archive.cleanText(projectTitle),
+    const { id, workspace, routeProject, projectTitle, sidebarStatus, raw } = data.archive;
+    const result = await connection.upload({ id, workspace, routeProject, projectTitle: projectTitle && archive.cleanText(projectTitle), sidebarStatus,
       raw: archive.redact(raw), title: archive.cleanText(data.title).slice(0, 512),
       messages: data.messages.map(({ id, role, text }) => ({ id, role, text: archive.cleanText(text) })), attachments }, signal, pairing);
-    return { archived: true, missingMedia: result.failures?.length || 0 };
+    return { archived: true, missingMedia: result.failures?.length || 0, projectDiagnostic: result.projectDiagnostic };
   }
 
   // Rewrite media references for failed fetches (local + remote) in markdown

@@ -11,7 +11,7 @@ function date(seconds) {
 }
 
 export function prepareChatGPTArchive(input) {
-  const { id, workspace, raw, title, routeProject, projectTitle, messages, attachments } = input ?? {};
+  const { id, workspace, raw, title, routeProject, projectTitle, sidebarStatus, messages, attachments } = input ?? {};
   if (!conversationId(id) || !digest(workspace) || (routeProject != null && !projectId(routeProject)) ||
       typeof title !== "string" || !title.trim() || title.length > 512 || !Array.isArray(messages) ||
       !messages.length || messages.length > limits.messages || !Array.isArray(attachments) || attachments.length > limits.attachments) {
@@ -52,7 +52,7 @@ export function prepareChatGPTArchive(input) {
   });
   const session = {
     id, source: "ChatGPT", title: cleanText(title).trim(), startedAt: date(body.create_time), endedAt: date(body.update_time),
-    ...projectFor(body, routeProject, projectTitle), attachments: attachmentInfo,
+    ...projectFor(cleanRaw, routeProject, projectTitle, sidebarStatus), attachments: attachmentInfo,
     messages: messages.map(({ role, text }) => ({ role, blocks: [{ type: "text", text: cleanText(text) }] })),
     history: {
       history_status: fallback ? "active_chain_fallback" : "active_chain_verified",
@@ -88,8 +88,9 @@ export function prepareChatGPTArchive(input) {
 
 export async function archiveChatGPT(root, input, signal) {
   const source = prepareChatGPTArchive(input);
-  return saveProjectArchive({
+  const result = await saveProjectArchive({
     root, codexHome: process.env.CODEX_HOME, kind: "chatgpt", workspaceId: source.workspace,
     ids: [source.session.id], options: {}, signal, openSession: async () => source
   });
+  return { ...result, projectDiagnostic: { status: source.session.projectStatus, reason: source.session.projectResolution } };
 }

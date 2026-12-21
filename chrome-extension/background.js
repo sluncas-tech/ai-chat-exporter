@@ -477,36 +477,6 @@ async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId,
             workspace = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("");
           }
 
-          async function getProjectName(projectId, headers) {
-            if (!archiveData.projectId(projectId)) return null;
-            // Read only the sidebar route already loaded by this page. Its
-            // catalog may be partial, so a missing entry proves nothing.
-            const route = performance.getEntriesByType("resource").map(entry => {
-              try { return new URL(entry.name); } catch { return null; }
-            }).find(url => url?.origin === location.origin && /^\/backend-api\/gizmos\/(?:snorlax\/)?sidebar\/?$/.test(url.pathname));
-            if (!route) return null;
-            route.search = "";
-            route.hash = "";
-            try {
-              const catalogHeaders = globalThis.ChatGPTConversationGraph.fileRequestHeaders(headers);
-              const response = await fetch(route, { headers: catalogHeaders, credentials: "same-origin", redirect: "error",
-                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
-              if (!response.ok) return null;
-              const reader = response.body.getReader(), chunks = [];
-              let size = 0;
-              try {
-                for (;;) {
-                  const { value, done } = await reader.read();
-                  if (done) break;
-                  size += value.byteLength;
-                  if (size > 2 * 1024 * 1024) return null;
-                  chunks.push(value);
-                }
-              } finally { await reader.cancel().catch(() => {}); }
-              return archiveData.projectName(JSON.parse(await new Blob(chunks).text()), projectId);
-            } catch { return null; }
-          }
-
           const resolveMessageMedia = async (messages, headers, conversationContext = {}) => {
             if (!shouldResolveMedia) {
               return { messages, discovered: 0, resolved: 0, failed: 0 };
@@ -1231,8 +1201,14 @@ async function preloadChatGptChain(tabId, tabUrl, tabTitle, includeMedia, runId,
                     result.messages.reduce((n, message) => n + (message.attachments?.length || 0), 0) > archiveData.limits.attachments) {
                   throw new Error("The ChatGPT archive history could not be verified or exceeds its limits.");
                 }
-                archive = { id, workspace, raw: archiveData.redact(result.raw),
-                  projectTitle: await getProjectName(first.gizmo_id, variant.headers), routeProject: currentProjectId };
+                const history = archiveData.projectHistory(result.raw, currentProjectId);
+                const sidebar = history.id ? await archiveData.lookupSidebarProject(history.id, {
+                  origin: location.origin, resources: performance.getEntriesByType("resource"),
+                  headers: globalThis.ChatGPTConversationGraph.fileRequestHeaders(variant.headers),
+                  signal: controller.signal
+                }) : null;
+                archive = { id, workspace, raw: archiveData.redact(result.raw), projectTitle: sidebar?.title ?? null,
+                  sidebarStatus: sidebar?.status ?? null, routeProject: currentProjectId };
               }
               const media = await resolveMessageMedia(
                 result.messages,
@@ -1855,6 +1831,9 @@ async function runBatchExport(targetTabs, options, runId, signal) {
             : `Successfully downloaded: ${path}`, missing ? "error" : "success");
           if (archive && offscreenResponse?.status === "success" && offscreenResponse.archived) {
             logProgress("Saved the ChatGPT conversation in the local archive.", "success");
+            if (offscreenResponse.projectDiagnostic?.status === "unknown") {
+              logProgress("ChatGPT project unresolved: " + offscreenResponse.projectDiagnostic.reason, "info");
+            }
             successfulExports++;
           } else if (offscreenResponse && offscreenResponse.status === "success" && folderFiles && folderFiles.length) {
             // A chat with attachments becomes a folder in Downloads: its

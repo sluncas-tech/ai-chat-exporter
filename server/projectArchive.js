@@ -244,7 +244,8 @@ async function updateConversation(provider, kind, source, options, signal) {
   const { projects, chats } = await scanArchive(provider, kind);
   const old = chats.get(session.id);
   if (old?.status === "assigned" && session.projectStatus === "unknown") {
-    throw new Error("The current Codex project membership could not be verified. The archived chat stays in its existing project.");
+    const diagnostic = kind === "chatgpt" ? " (" + session.projectResolution + ")" : "";
+    throw new Error("The current project membership could not be verified" + diagnostic + ". The archived chat stays in its existing project.");
   }
   if (old && kind === "chatgpt") source.assertSafeUpdate(old.meta);
   const marker = { schema_version: 1, source: kind, project_id: session.projectId,

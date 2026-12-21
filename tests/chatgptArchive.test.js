@@ -42,7 +42,6 @@ function payload({ id = "test-chat", project = first, projectTitle = "Projekt Ž
 it("uses the verified sidebar and history schema, distinguishes no project, and fails closed on conflicts", () => {
   const assigned = payload();
   const body = assigned.raw.pages[0];
-  expect(provider.projectName({ items: [{ gizmo: { gizmo: { id: first, display: { name: "Projekt" } }, owner: "private" } }] }, first)).toEqual("Projekt");
   expect(prepareChatGPTArchive(assigned).session.projectStatus).toEqual("assigned");
   expect(prepareChatGPTArchive(payload({ project: null })).session.projectStatus).toEqual("unassigned");
   const missing = payload({ project: null });
@@ -50,8 +49,9 @@ it("uses the verified sidebar and history schema, distinguishes no project, and 
   expect(prepareChatGPTArchive(missing).session.projectStatus).toEqual("unknown");
   const noCatalog = payload({ projectTitle: "" });
   expect(prepareChatGPTArchive(noCatalog).session.projectStatus).toEqual("unknown");
-  expect(provider.projectFor({ ...body, gizmo_type: "gpt" }, first, "A GPT").projectStatus).toEqual("unknown");
-  expect(provider.projectFor(body, second, "Projekt").projectStatus).toEqual("unknown");
+  expect(provider.projectFor({ scope: "mapping_response", graph: { ...body, gizmo_type: "gpt" } }, first, "A GPT").projectStatus).toEqual("unknown");
+  expect(provider.projectFor({ scope: "mapping_response", graph: body, pages: [payload({ project: second }).raw.pages[0]] },
+    second, "Projekt").projectResolution).toEqual("history_project_conflict");
   expect(() => prepareChatGPTArchive({ ...assigned, workspace: undefined })).toThrow(/metadata/);
   assigned.raw.pages.pop();
   expect(() => prepareChatGPTArchive(assigned)).toThrow(/incomplete/);
@@ -71,6 +71,102 @@ it("captures the original pagination bodies before selecting the active messages
   expect(result.raw).toEqual({ scope: "paginated_active_history", pages: expected });
   expect(result.messages.map(message => message.id)).toEqual(["q", "a"]);
   expect(provider.redact(result.raw).pages[1].messages[1].content.parts[0]).toBe("Synthetic hidden message");
+});
+
+function sevenPages() {
+  const input = payload();
+  const continuations = Array.from({ length: 5 }, (_, index) => ({
+    messages: [{ id: "s" + index, author: { role: "system" }, content: { parts: ["Fixture"] } }],
+    safe_urls: [], blocked_urls: [], page_info: { has_previous_page: true, start_cursor: "fixture-" + index }
+  }));
+  input.raw.pages.splice(1, 0, ...continuations);
+  Object.assign(input.raw.pages[6], { safe_urls: [], blocked_urls: [] });
+  return input;
+}
+
+it("preserves first-page project metadata across seven pages and reuses the known route without a resource timing entry", async () => {
+  const input = sevenPages();
+  const responses = input.raw.pages.values();
+  const fetched = await globalThis.ChatGPTConversationGraph.fetchActiveMessages(input.id, {
+    captureRaw: { maxRaw: provider.limits.raw }, maxPages: 7,
+    fetchImpl: async () => Response.json(responses.next().value)
+  });
+  expect(fetched.pages).toBe(7);
+  expect(fetched.projectId).toBe(first);
+  expect(fetched.raw.pages[0]).toMatchObject({ gizmo_id: first, gizmo_type: "snorlax", conversation_template_id: first });
+  expect(fetched.raw.pages.slice(1).every(page => !Object.hasOwn(page, "gizmo_id"))).toBe(true);
+  const title = await provider.lookupSidebarProject(provider.projectHistory(fetched.raw, first).id, {
+    origin: "https://chatgpt.com", resources: [], headers: { Accept: "application/json" }, signal: signal(),
+    fetchImpl: async (url, options) => {
+      expect(url.href).toBe("https://chatgpt.com/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=5");
+      expect(options).toMatchObject({ credentials: "same-origin", redirect: "error", cache: "no-store" });
+      return Response.json({ items: [{ gizmo: { gizmo: { id: first, display: { name: "Přesný název" } } }, owner: token }] });
+    }
+  });
+  expect(title).toEqual({ status: "sidebar_project_verified", title: "Přesný název" });
+  const result = prepareChatGPTArchive({ ...input, raw: fetched.raw, projectTitle: title.title, sidebarStatus: title.status });
+  expect(result.session).toMatchObject({ projectStatus: "assigned", projectId: first, projectTitle: title.title });
+  input.raw.pages[3].gizmo_id = null;
+  expect(prepareChatGPTArchive(input).session.projectResolution).toBe("history_project_conflict");
+});
+
+it("keeps a known ID through an incomplete or unavailable catalog and preserves a previously assigned archive", async () => {
+  const input = sevenPages();
+  const root = await fixture();
+  const loadName = options => provider.lookupSidebarProject(first, {
+    origin: "https://chatgpt.com", resources: [], signal: signal(), ...options
+  });
+  const partial = await loadName({
+    fetchImpl: async () => Response.json({ items: [{ gizmo: { gizmo: { id: second } } }], cursor: "fixture" })
+  });
+  expect(partial).toEqual({ status: "sidebar_project_missing" });
+  const offline = await loadName({ fetchImpl: async () => { throw new Error(token); } });
+  expect(offline).toEqual({ status: "sidebar_unavailable" });
+  const unknown = { ...input, projectTitle: null, sidebarStatus: offline.status };
+  const initial = await archiveChatGPT(root, unknown, signal());
+  expect(initial.projectDiagnostic).toEqual({ status: "unknown", reason: "sidebar_unavailable" });
+  expect(initial.saved[0]).toContain("Unknown project");
+  const metadataName = input.title + ".metadata.json";
+  expect(await json(path.join(root, initial.saved[0], metadataName))).toMatchObject({
+    project_status: "unknown", project_id: null, observed_project_id: first, project_resolution: "sidebar_unavailable"
+  });
+  const corrected = await archiveChatGPT(root, input, signal());
+  expect(corrected.saved[0]).toContain("Projekt Žluťoučký");
+  expect(await readdir(path.join(root, "ChatGPT", "Unknown project"))).toEqual(["_project.json"]);
+  expect((await archiveChatGPT(root, input, signal())).saved).toEqual(corrected.saved);
+  await expect(archiveChatGPT(root, unknown, signal())).rejects.toThrow(/sidebar_unavailable.*stays in its existing project/);
+  const assigned = await json(path.join(root, corrected.saved[0], metadataName));
+  expect(assigned).toMatchObject({ project_id: first, project_resolution: "sidebar_project_verified" });
+}, 20000);
+
+it("consults the known sidebar when the observed catalog contains no usable project name", async () => {
+  const requests = [];
+  const result = await provider.lookupSidebarProject(first, {
+    origin: "https://chatgpt.com", signal: signal(),
+    resources: [{ name: "https://chatgpt.com/backend-api/gizmos/sidebar?conversations_per_gizmo=8" }],
+    fetchImpl: async (url) => {
+      requests.push(url.pathname);
+      return Response.json({ items: [{ gizmo: {
+        gizmo: { id: first, ...(requests.length > 1 ? { display: { name: "Známý projekt" } } : {}) }
+      } }] });
+    }
+  });
+  expect(requests).toEqual(["/backend-api/gizmos/sidebar", "/backend-api/gizmos/snorlax/sidebar"]);
+  expect(result).toEqual({ status: "sidebar_project_verified", title: "Známý projekt" });
+});
+
+it("forwards only a bounded sidebar query and stops when access is denied", async () => {
+  const requests = [];
+  const result = await provider.lookupSidebarProject(first, {
+    origin: "https://chatgpt.com", signal: signal(),
+    resources: [
+      { name: "https://chatgpt.com/backend-api/gizmos/sidebar?conversations_per_gizmo=8&other=" + token },
+      { name: "https://example.test/backend-api/gizmos/snorlax/sidebar" }
+    ],
+    fetchImpl: async url => { requests.push(url.href); return new Response(null, { status: 403 }); }
+  });
+  expect(requests).toEqual(["https://chatgpt.com/backend-api/gizmos/sidebar?conversations_per_gizmo=8"]);
+  expect(result).toEqual({ status: "sidebar_access_denied" });
 });
 
 it("stores redacted raw pages and a clean active Markdown, renames and moves stable IDs, and recovers attachments", async () => {

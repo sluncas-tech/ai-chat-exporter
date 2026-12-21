@@ -49,23 +49,109 @@ globalThis.AIChatGPTArchiveData = (() => {
     return visit(value, 0);
   }
 
-  function projectName(sidebar, key) {
-    if (!projectId(key) || !Array.isArray(sidebar?.items)) return null;
-    const matches = sidebar.items.filter(item => item?.gizmo?.gizmo?.id === key);
-    const title = matches[0]?.gizmo?.display?.name ?? matches[0]?.gizmo?.gizmo?.display?.name;
-    return matches.length === 1 && typeof title === "string" && title.trim() ? cleanText(title.trim().slice(0, 512)) : null;
+  const projectFields = ["gizmo_id", "gizmo_type", "conversation_template_id"];
+  const sidebarFailures = [
+    "sidebar_project_missing", "sidebar_name_missing", "sidebar_name_conflict",
+    "sidebar_access_denied", "sidebar_rate_limited", "sidebar_http_error",
+    "sidebar_invalid_response", "sidebar_timeout", "sidebar_unavailable"
+  ];
+
+  function projectHistory(raw, routeProject) {
+    const pages = raw?.scope === "paginated_active_history" && Array.isArray(raw.pages) ? raw.pages : [];
+    const first = raw?.scope === "mapping_response" ? raw.graph : pages[0];
+    if (!first || !projectFields.every(key => Object.hasOwn(first, key))) return { code: "history_project_fields_missing" };
+    const { gizmo_id: id, gizmo_type: type, conversation_template_id: template } = first;
+    // A continuation only contributes evidence for fields it actually contains.
+    if (pages.slice(1).some(page => projectFields.some(key => Object.hasOwn(page, key) && page[key] !== first[key]) ||
+        (page.project_id != null && page.project_id !== id))) return { code: "history_project_conflict" };
+    if ((routeProject && routeProject !== id) || (first.project_id != null && first.project_id !== id) ||
+        (type === "snorlax" && id !== template)) return { code: "history_project_conflict" };
+    if (id === null && type === null && template === null) return { code: "confirmed_unassigned" };
+    if (type !== "snorlax" || !projectId(id)) return { code: "history_project_type_unknown" };
+    return { code: "verified_project_id", id };
   }
 
-  function projectFor(body, routeProject, name) {
-    const unknown = { projectStatus: "unknown", projectId: null, projectTitle: null };
-    if (!body || !["gizmo_id", "gizmo_type", "conversation_template_id"].every(key => Object.hasOwn(body, key))) return unknown;
-    const { gizmo_id: id, gizmo_type: type, conversation_template_id: template } = body;
-    if (id === null && type === null && template === null && !routeProject && body.project_id == null) {
-      return { ...unknown, projectStatus: "unassigned" };
+  function projectFor(raw, routeProject, name, sidebarStatus) {
+    const history = projectHistory(raw, routeProject);
+    const unknown = { projectStatus: "unknown", projectId: null, projectTitle: null, observedProjectId: history.id ?? null };
+    if (history.code === "confirmed_unassigned") {
+      return { ...unknown, projectStatus: "unassigned", projectResolution: history.code };
     }
-    if (type !== "snorlax" || !projectId(id) || id !== template || (routeProject && routeProject !== id) ||
-        (body.project_id != null && body.project_id !== id) || typeof name !== "string" || !name.trim()) return unknown;
-    return { projectStatus: "assigned", projectId: id, projectTitle: cleanText(name.slice(0, 512)).trim() };
+    if (!history.id) return { ...unknown, projectResolution: history.code };
+    const title = typeof name === "string" ? cleanText(name.slice(0, 512)).trim() : "";
+    if (!title || sidebarFailures.includes(sidebarStatus)) {
+      return { ...unknown, projectResolution: sidebarFailures.includes(sidebarStatus) ? sidebarStatus : "sidebar_name_missing" };
+    }
+    return { ...unknown, projectStatus: "assigned", projectId: history.id, projectTitle: title, projectResolution: "sidebar_project_verified" };
+  }
+
+  function sidebarProject(sidebar, id) {
+    if (!Array.isArray(sidebar?.items)) return { status: "sidebar_invalid_response" };
+    const matches = sidebar.items.filter(item => item?.gizmo?.gizmo?.id === id);
+    if (!matches.length) return { status: "sidebar_project_missing" };
+    const names = new Set(matches.flatMap(({ gizmo }) => [gizmo.display?.name, gizmo.gizmo.display?.name])
+      .filter(name => typeof name === "string" && name.trim()).map(name => cleanText(name.trim().slice(0, 512))));
+    if (names.size > 1) return { status: "sidebar_name_conflict" };
+    if (!names.size) return { status: "sidebar_name_missing" };
+    return { status: "sidebar_project_verified", title: [...names][0] };
+  }
+
+  async function lookupSidebarProject(id, { origin, resources, headers, signal, fetchImpl = globalThis.fetch }) {
+    if (!projectId(id)) throw new Error("ChatGPT project ID is not verified.");
+    const fallback = "/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=5";
+    let observed;
+    for (const resource of [...resources].reverse()) {
+      try {
+        const url = new URL(resource.name);
+        if (url.origin !== origin || !/^\/backend-api\/gizmos\/(?:snorlax\/)?sidebar\/?$/.test(url.pathname)) continue;
+        const count = url.searchParams.get("conversations_per_gizmo");
+        const query = new URLSearchParams({ conversations_per_gizmo: /^(?:[0-9]|1[0-9]|20)$/.test(count ?? "") ? count : "5" });
+        observed = url.pathname.replace(/\/$/, "") + "?" + query;
+        break;
+      } catch { /* Ignore unusable resource entries. */ }
+    }
+    let failure = { status: "sidebar_unavailable" };
+    // A readable catalog gives more information than a later transport error.
+    const evidence = { sidebar_name_missing: 2, sidebar_project_missing: 1 };
+    const noteFailure = match => {
+      if ((evidence[match.status] ?? 0) >= (evidence[failure.status] ?? 0)) failure = match;
+    };
+    for (const route of new Set([observed, fallback].filter(Boolean))) {
+      signal.throwIfAborted();
+      const timeout = AbortSignal.timeout(6000);
+      try {
+        const response = await fetchImpl(new URL(route, origin), { headers, credentials: "same-origin", redirect: "error", cache: "no-store",
+          signal: AbortSignal.any([signal, timeout]) });
+        if (response.status === 401 || response.status === 403) return { status: "sidebar_access_denied" };
+        if (response.status === 429) return { status: "sidebar_rate_limited" };
+        if (!response.ok) {
+          noteFailure({ status: "sidebar_http_error" });
+          continue;
+        }
+        let catalog;
+        const reader = response.body.getReader(), chunks = [];
+        let size = 0;
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > 2 * 1024 * 1024) break;
+            chunks.push(value);
+          }
+          if (size <= 2 * 1024 * 1024) catalog = JSON.parse(await new Blob(chunks).text());
+        } catch { /* Report malformed or interrupted sidebar data without its content. */ }
+        finally { await reader.cancel().catch(() => {}); }
+        signal.throwIfAborted();
+        const match = timeout.aborted ? { status: "sidebar_timeout" } : sidebarProject(catalog, id);
+        if (match.status === "sidebar_project_verified" || match.status === "sidebar_name_conflict") return match;
+        noteFailure(match);
+      } catch {
+        signal.throwIfAborted();
+        noteFailure({ status: timeout.aborted ? "sidebar_timeout" : "sidebar_unavailable" });
+      }
+    }
+    return failure;
   }
 
   function route(url) {
@@ -90,5 +176,5 @@ globalThis.AIChatGPTArchiveData = (() => {
     } catch { return false; }
   }
 
-  return { limits, cleanText, redact, projectName, projectFor, route, conversationId, projectId, digest, assetUrl };
+  return { limits, cleanText, redact, projectHistory, projectFor, lookupSidebarProject, route, conversationId, projectId, digest, assetUrl };
 })();
