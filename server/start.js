@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { createLocalSessions, localSessionsMiddleware, LOCAL_APP_VERSION } from "./localSessions.js";
 import { LOCAL_PORT } from "../src/appConfig.js";
+import { chatGPTArchiveMiddleware } from "./chatgptArchiveApi.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist");
 const built = JSON.parse(await readFile(path.join(root, "build-info.json"), "utf8"));
@@ -14,9 +15,10 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("AI_
 const address = `http://127.0.0.1:${port}/ai-chat-exporter/?source=codex`;
 const store = createLocalSessions();
 const api = localSessionsMiddleware(store);
+const cloudArchive = chatGPTArchiveMiddleware();
 const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".zip": "application/zip", ".png": "image/png", ".json": "application/json", ".shortcut": "application/octet-stream" };
 const server = http.createServer((req, res) => {
-  api(req, res, async () => {
+  cloudArchive(req, res, () => api(req, res, async () => {
     try {
       const url = new URL(req.url, address);
       // Local session access requires the numeric loopback origin.
@@ -37,7 +39,7 @@ const server = http.createServer((req, res) => {
       res.setHeader("Cache-Control", "no-store");
       res.end(await readFile(file));
     } catch { res.writeHead(404); res.end("File not found. Build the app first with npm run build."); }
-  });
+  }));
 });
 function openBrowser() { if (process.argv.includes("--open")) spawn(process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open", [address], { stdio: "ignore" }).on("error", () => {}); }
 server.on("error", async error => {

@@ -16,6 +16,7 @@ async function folderOf(response, blobs) {
 }
 import "../chrome-extension/exportCore.js";
 import "../chrome-extension/exportTransport.js";
+import "../chrome-extension/chatgptArchiveData.js";
 
 const source = readFileSync(
   new URL("../chrome-extension/offscreen.js", import.meta.url),
@@ -23,6 +24,69 @@ const source = readFileSync(
 );
 
 describe("offscreen packaging", () => {
+  it("accepts the current SPA route in the approved document and rejects stale documents and runs", async () => {
+    let onMessage;
+    const uploads = [];
+    const extensionId = "a".repeat(32);
+    const origin = "https://chatgpt.com";
+    const runId = "new-run", transferId = runId + ":12", id = "selected";
+    const approved = { action: "authorizeArchiveTransfer", tabId: 12, documentId: "active-document",
+      origin, runId, transferId, id, pairing: { port: 4179, key: "synthetic" } };
+    const workerUrl = "chrome-extension://" + extensionId + "/background.js";
+    const worker = { id: extensionId, url: workerUrl };
+    const currentTab = { id: 12, url: origin + "/g/g-p-" + "a".repeat(32) + "-example/c/selected" };
+    // These are the fields Chromium reports when pushState leaves sender.url
+    // at the initial document route while the tab snapshot follows the SPA.
+    const chat = { id: extensionId, origin, frameId: 0, documentLifecycle: "active", documentId: "active-document",
+      url: origin + "/", tab: currentTab };
+    vm.runInNewContext(source, {
+      AbortController, setTimeout, clearTimeout, setInterval: () => 1,
+      AIChatGPTArchiveData: globalThis.AIChatGPTArchiveData,
+      AIChatExporterTransport: globalThis.AIChatExporterTransport,
+      AIChatGPTArchiveConnection: { async upload(payload, _signal, pairing) { uploads.push({ payload, pairing }); return {}; } },
+      chrome: { runtime: {
+        id: extensionId, getURL: () => workerUrl,
+        connect: () => ({ onDisconnect: { addListener() {} } }),
+        onMessage: { addListener(fn) { onMessage = fn; } },
+        sendMessage(_request, callback) { callback?.(); }
+      } }
+    }, { filename: "offscreen.js" });
+
+    const begin = { action: "exportTransfer", operation: "begin", archive: true, runId, transferId };
+    const direct = (message, sender) => {
+      let response;
+      onMessage(message, sender, result => { response = result; });
+      return response;
+    };
+    expect(direct(begin, chat).error).toContain("(no_authorization)");
+    expect(direct(approved, chat)).toBeUndefined();
+    expect(direct(approved, worker)).toMatchObject({ status: "ok" });
+    for (const [sender, reason] of [
+      [{ ...chat, id: "b".repeat(32) }, "extension"], [{ ...chat, origin: "https://chat.openai.com" }, "origin"],
+      [{ ...chat, frameId: 1 }, "frame"], [{ ...chat, tab: { ...currentTab, id: 13 } }, "tab"],
+      [{ ...chat, documentId: "old-document" }, "document"], [{ ...chat, documentLifecycle: "cached" }, "lifecycle"],
+      [{ ...chat, tab: { ...currentTab, url: origin + "/c/another" } }, "conversation"],
+      [{ ...chat, tab: { id: 12 } }, "conversation"]
+    ]) expect(direct(begin, sender).error).toContain("(" + reason + ")");
+    expect(direct({ ...begin, runId: "old-run" }, chat).error).toContain("(run)");
+    expect(direct({ ...begin, transferId: "other-transfer" }, chat).error).toContain("(run)");
+    const upload = { action: "zipAndDownload", runId, transferId, options: { archive: true } };
+    expect(direct({ ...upload, runId: "old-run" }, worker).status).toBe("error");
+    expect(direct({ action: "cancelOffscreenExport", runId }, chat)).toBeUndefined();
+    expect(direct({ action: "cancelOffscreenExport", runId: "old-run" }, worker)).toBeUndefined();
+    const raw = { scope: "paginated_active_history", pages: [] };
+    await globalThis.AIChatExporterTransport.send({
+      title: "Synthetic selected chat", messageCount: 1, archive: { id, raw }, archiveAttachments: [],
+      messages: [{ id: "prompt", role: "## You", text: "Synthetic text" }],
+      savedMedia: [], remoteQueue: [], failedFetches: []
+    }, transferId, request => Promise.resolve(direct({ ...request, archive: true, runId }, chat)));
+    expect(uploads).toHaveLength(0);
+    const response = await new Promise(resolve => onMessage(upload, worker, resolve));
+    expect(response).toMatchObject({ status: "success", archived: true });
+    expect(uploads).toMatchObject([{ payload: { id, raw }, pairing: approved.pairing }]);
+    expect(direct(begin, chat).error).toContain("(no_authorization)");
+  });
+
   it('excludes user messages and their files from replies-only archives', async () => {
     let onMessage;
     const { blobs, URL } = blobUrls();

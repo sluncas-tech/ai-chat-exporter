@@ -2,6 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { viteSingleFile } from 'vite-plugin-singlefile'
 import { localSessionsMiddleware } from './server/localSessions.js'
+import { chatGPTArchiveMiddleware } from './server/chatgptArchiveApi.js'
 import { VERSION } from './src/appConfig.js'
 
 // `npm run build`            -> GitHub Pages bundle under /ai-chat-exporter/
@@ -12,6 +13,7 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), { name: 'version-stamp', generateBundle() {
       this.emitFile({ type: 'asset', fileName: 'build-info.json', source: JSON.stringify({ version: VERSION }) })
     } }, { name: 'local-session-reader', configureServer(server) {
+      server.middlewares.use(chatGPTArchiveMiddleware())
       server.middlewares.use(localSessionsMiddleware())
     } }, ...(isStandalone ? [viteSingleFile()] : [])],
     base: isStandalone ? './' : '/ai-chat-exporter/',

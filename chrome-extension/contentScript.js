@@ -107,8 +107,14 @@
         : context;
       runExport(request.options, preloadedContext || null)
         .then(async result => {
+          if (request.options?.archive) {
+            if (!chain?.archive || chain.runId !== context.runId || chain.archive.id !== context.conversationId ||
+                globalThis.AIChatGPTArchiveData.route(location.href)?.id !== chain.archive.id) throw new Error("ChatGPT archive data did not match the selected document.");
+            result.archive = chain.archive;
+          }
           const transferred = await globalThis.AIChatExporterTransport.send(result, request.transferId,
-            payload => chrome.runtime.sendMessage(payload),
+            payload => chrome.runtime.sendMessage(request.options?.archive
+              ? { ...payload, archive: true, runId: context.runId } : payload),
             () => { if (exportCancelled) throw new Error("Export cancelled."); });
           stopKeepAlive();
           sendResponse({ status: "success", ...transferred });
@@ -1653,6 +1659,7 @@
       };
     }
 
+    const archiveAttachments = [];
     function chatGptAttachmentMarkdown(message) {
       if (!options.includeMedia) return '';
       const attachments = Array.isArray(message && message.attachments)
@@ -1668,6 +1675,23 @@
           : attachment.url
             ? 'chatgpt-url:' + attachment.url
             : 'chatgpt-unresolved:' + message.id + ':' + index;
+
+        if (options.archive) {
+          const helper = globalThis.AIChatGPTArchiveData;
+          if (archiveAttachments.length >= helper.limits.attachments) throw new Error("Too many ChatGPT archive attachments.");
+          const filename = helper.assetUrl(attachment.url, location.origin)
+            ? enqueueMedia(attachment.url, attachment.kind || "attachment", name, {
+              preferredFilename: name, mimeType: attachment.mimeType || "", logicalKey
+            }) : null;
+          const fileId = attachment.fileId;
+          const identity = typeof fileId === "string" && /^[a-z0-9_-]{1,200}$/i.test(fileId) && helper.conversationId(message.id)
+            ? [message.id, fileId] : null;
+          const index = archiveAttachments.length;
+          archiveAttachments.push({ filename, identity, label: helper.cleanText(name).slice(0, 512),
+            mime: attachment.mimeType || "", image: attachment.kind === "image" });
+          parts.push((attachment.kind === "image" ? "!" : "") + "[" + label.replace(/[\r\n]/g, " ") + "](attachment:" + index + ")");
+          return;
+        }
 
         if (!attachment.url) {
           if (!mediaResolutionFailures.some(failure => failure.logicalKey === logicalKey)) {
@@ -2295,7 +2319,7 @@
         // A mounted turn can still be collapsed or only partly rendered.
         // Never replace a complete API answer with a shorter page fragment.
         const original = withoutChatGptAttachmentPlaceholders(message.text);
-        let text = dom && dom.text.length >= original.length ? dom.text : message.text;
+        let text = !options.archive && dom && dom.text.length >= original.length ? dom.text : message.text;
         if (options.includeMedia) {
           const attachmentMarkdown = chatGptAttachmentMarkdown(message);
           text = withoutChatGptAttachmentPlaceholders(text);
@@ -2344,13 +2368,19 @@
     const localQueue = mediaQueue.filter(item => item.isLocal);
     const remoteQueue = mediaQueue.filter(item => !item.isLocal);
 
+    let archiveMediaBytes = 0;
     if (localQueue.length > 0) {
       for (let i = 0; i < localQueue.length; i++) {
         checkCancelled();
         const item = localQueue[i];
         updateProgress(`Fetching local attachment ${i+1}/${localQueue.length}: ${item.filename}...`);
         try {
-          const blob = await globalThis.AIChatExporterCore.readPageMedia(item, document, abortController.signal);
+          const cap = options.archive ? globalThis.AIChatGPTArchiveData.limits.attachment : undefined;
+          const blob = await globalThis.AIChatExporterCore.readPageMedia(item, document, abortController.signal, cap);
+          if (cap) {
+            if (archiveMediaBytes + blob.size > 40 * 1024 * 1024) throw new Error("Archive media exceeds the batch size limit.");
+            archiveMediaBytes += blob.size;
+          }
 
           const base64Data = await new Promise((resolve, reject) => {
             const reader = new FileReader();
@@ -2407,7 +2437,10 @@
       exporterVersion,
       messageCount: ordered.length,
       history: isChatGPT && chatGptApiMessages ? { status: "complete", basis: "Authoritative ChatGPT root-to-current conversation chain" } : { status: "page_capture", basis: "Conversation messages loaded from the provider page" },
-      messages: ordered.map(m => ({ role: m.role, text: m.text })),
+      messages: ordered.map(m => options.archive
+        ? { id: m.id, role: m.role, text: globalThis.AIChatGPTArchiveData.cleanText(m.text) }
+        : { role: m.role, text: m.text }),
+      ...(options.archive ? { archiveAttachments } : {}),
       savedMedia,
       remoteQueue,
       failedFetches,

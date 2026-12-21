@@ -447,6 +447,15 @@
         </div>
       </div>
 
+      <details class="card-panel">
+        <summary>ChatGPT project archive</summary>
+        <p>Installation ID <code id="archive-installation"></code></p>
+        <label>Local app port <input id="archive-port" type="number" min="1024" max="65535" value="4179" /></label>
+        <p><label>Pairing code <input id="archive-code" type="password" maxlength="32" autocomplete="off" /></label>
+          <button type="button" id="archive-pair">Pair</button></p>
+        <p><label><input type="checkbox" id="archive-mode" /> Save selected ChatGPT chats to the local archive</label></p>
+      </details>
+
       <button id="export-btn" class="action-btn" disabled>Export Selected Chats</button>
       <button id="cancel-btn" class="action-btn" style="background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%); box-shadow: 0 4px 12px rgba(239, 68, 68, 0.25); display: none; margin-top: 8px;">Cancel Export</button>
 
@@ -460,6 +469,8 @@
     <script src="exportSelection.js"></script>
     <!-- Extension Logic -->
     <script src="extraBrowserAdapters.js"></script>
+    <script src="chatgptArchiveData.js"></script>
+    <script src="archiveConnection.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

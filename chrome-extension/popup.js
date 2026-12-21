@@ -261,6 +261,28 @@ document.addEventListener("DOMContentLoaded", () => {
   // Note: markdown + zip assembly happens in offscreen.js (see buildMarkdown there),
   // which runs in a DOM context that can create Blob URLs for the files.
 
+  const archiveConnection = globalThis.AIChatGPTArchiveConnection;
+  const archiveMode = document.getElementById("archive-mode");
+  document.getElementById("archive-installation").textContent = chrome.runtime.id;
+  document.getElementById("archive-pair").addEventListener("click", async () => {
+    if (popupExporting) return;
+    const input = document.getElementById("archive-code");
+    const code = input.value.trim();
+    const port = Number(document.getElementById("archive-port").value);
+    if (!/^[A-Za-z0-9_-]{32}$/.test(code) || !Number.isInteger(port) || port < 1024 || port > 65535) {
+      logStatus("Enter the local port and the pairing code from the local app.", "error");
+      return;
+    }
+    try {
+      const granted = await chrome.permissions.request({ origins: [archiveConnection.pattern] });
+      if (!granted) throw new Error("Local archive permission was declined. Downloads is still available.");
+      await archiveConnection.pair(port, code);
+      input.value = "";
+      archiveMode.checked = true;
+      logStatus("Paired with the local ChatGPT archive.", "success");
+    } catch (error) { logStatus(error.message, "error"); }
+  });
+
   // Main export action
   exportBtn.addEventListener("click", async () => {
     if (popupExporting) return;
@@ -271,6 +293,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const targetTabIds = targets.map(target => target.id);
 
     if (targetTabIds.length === 0) return;
+    const archive = archiveMode.checked;
+    if (archive && (targets.some(tab => !globalThis.AIChatGPTArchiveData.route(tab.url)) || !await archiveConnection.paired())) {
+      logStatus("Select only ChatGPT conversations and pair with the local app, or turn off archive mode for Downloads.", "error");
+      return;
+    }
     if (targetTabIds.length > 1 && !(await confirmBatch(targets))) return;
 
     // Each run gets a clean status panel so stale scan and export messages do
@@ -299,6 +326,7 @@ document.addEventListener("DOMContentLoaded", () => {
       tabDetails: targets,
       confirmation: { steps: 2, targetIds: targetTabIds },
       options: {
+        archive,
         repliesOnly: toggleRepliesOnly.checked,
         includeThinking: toggleThinking.checked,
         includeTools: toggleTools.checked,

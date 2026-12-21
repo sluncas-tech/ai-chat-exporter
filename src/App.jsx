@@ -2,6 +2,7 @@ import { useState } from "react";
 import "./App.css";
 import { BrowserSetup } from "./components/BrowserSetup.jsx";
 import { ExportWorkspace } from "./components/ExportWorkspace.jsx";
+import { ChatGPTArchiveSettings } from "./components/ChatGPTArchiveSettings.jsx";
 import { VERSION, REPOSITORY, localSources, SOURCE_NAMES } from "./appConfig.js";
 
 const sources = [
@@ -20,7 +21,10 @@ export default function App() {
         <a className="sidebar-help" href={`https://github.com/${REPOSITORY}/issues`}>Report a problem ↗</a>
       </aside>
       <main><div className="page-heading"><h1>{source === "browser" ? "Export browser chats" : `Export ${active.name} chats`}</h1><p>{source === "browser" ? "Save conversations and attachments as Markdown." : "Find a conversation by its name, select it, and export."}</p></div>
-        {source === "browser" ? <BrowserSetup /> : <ExportWorkspace key={source} source={source} />}
+        {source === "browser" ? <>
+          {location.hostname === "127.0.0.1" && <ChatGPTArchiveSettings />}
+          <BrowserSetup />
+        </> : <ExportWorkspace key={source} source={source} />}
         <footer>AI Chat Exporter <span>·</span> Made to keep your conversations yours.</footer>
       </main>
     </div>

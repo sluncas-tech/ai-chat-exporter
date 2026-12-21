@@ -121,13 +121,40 @@ async function buildMarkdown(data, signal) {
   return md;
 }
 
+let archiveTransfer;
+const workerSender = sender => sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL("background.js");
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.action === "authorizeArchiveTransfer") {
+    if (!workerSender(sender)) return false;
+    if (activePackaging?.archive) activePackaging.controller.abort();
+    transfers.clear();
+    archiveTransfer = { tabId: request.tabId, documentId: request.documentId, id: request.id, origin: request.origin,
+      runId: request.runId, transferId: request.transferId, pairing: request.pairing, size: 0 };
+    sendResponse({ status: "ok" });
+    return true;
+  }
   if (request.action === "exportTransfer") {
-    try { transfers.receive(request); sendResponse({ status: "ok" }); }
+    try {
+      if (archiveTransfer || activePackaging?.archive || request.archive === true) {
+        const mismatch = globalThis.AIChatGPTArchiveData.archiveSenderMismatch(sender, request, archiveTransfer, chrome.runtime.id);
+        if (mismatch) throw new Error("Archive transfer sender did not match the selected document (" + mismatch + ").");
+        archiveTransfer.size += typeof request.chunk === "string" ? request.chunk.length : 0;
+        if (archiveTransfer.size > globalThis.AIChatGPTArchiveData.limits.payload) throw new Error("ChatGPT archive transfer exceeds its size limit.");
+      }
+      transfers.receive(request);
+      sendResponse({ status: "ok" });
+    }
     catch (error) { sendResponse({ status: "error", error: error.message }); }
     return true;
   }
   if (request.action === "cancelOffscreenExport") {
+    const archiveRun = archiveTransfer?.runId ?? (activePackaging?.archive ? activePackaging.runId : undefined);
+    if (archiveRun !== undefined) {
+      if (!workerSender(sender) || request.runId !== archiveRun) return false;
+      archiveTransfer = undefined;
+      transfers.clear();
+    }
     const matchesActiveRun = activePackaging && (
       request.runId === undefined || request.runId === activePackaging.runId
     );
@@ -139,11 +166,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === "zipAndDownload") {
+    const archive = request.options?.archive === true;
+    const approved = archiveTransfer;
+    if (archive || approved || activePackaging?.archive) {
+      if (!archive || !workerSender(sender)) return false;
+      if (!approved || approved.runId !== request.runId || approved.transferId !== request.transferId) {
+        sendResponse({ status: "error", error: "ChatGPT archive packaging was not authorized for this run." });
+        return true;
+      }
+      archiveTransfer = undefined;
+    }
     if (activePackaging && !activePackaging.controller.signal.aborted) {
       activePackaging.controller.abort();
     }
     const packaging = {
-      runId: request.runId,
+      archive, runId: request.runId,
       controller: new AbortController(),
     };
     activePackaging = packaging;
@@ -151,7 +188,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     Promise.resolve().then(() => {
       const data = request.transferId ? transfers.take(request.transferId) : request.data;
       if (data && /^https?:\/\//.test(request.sourceUrl || "")) data.sourceUrl = request.sourceUrl;
-      return processSessionDownload(data, request.options, packaging.controller.signal);
+      if (archive && data?.archive?.id !== approved.id) throw new Error("Archive conversation ID does not match the selected tab.");
+      return processSessionDownload(data, request.options, packaging.controller.signal, archive ? approved.pairing : null);
     })
       .then(resData => {
         throwIfPackagingCancelled(packaging.controller.signal);
@@ -161,7 +199,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           filename: resData.filename,
           folder: resData.folder,
           missingMedia: resData.missingMedia,
-          files: resData.files
+          files: resData.files,
+          archived: resData.archived,
+          projectDiagnostic: resData.projectDiagnostic
         });
       })
       .catch(err => {
@@ -175,6 +215,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       })
       .finally(() => {
         if (activePackaging === packaging) activePackaging = null;
+
       });
     return true; // Keep message channel open for async response
   }
@@ -190,10 +231,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
-async function processSessionDownload(data, options, signal) {
+async function processSessionDownload(data, options, signal, pairing) {
   options = options || {};
   throwIfPackagingCancelled(signal);
   logProgress(`Scraped ${data.messageCount} messages. Resolving remote media...`, "info");
+  const archive = options.archive ? globalThis.AIChatGPTArchiveData : null;
+  let archiveMediaBytes = archive ? data.savedMedia.reduce((n, item) => n + (item.blob?.size || 0), 0) : 0;
+  if (archive && (!Array.isArray(data.archiveAttachments) || data.archiveAttachments.length > archive.limits.attachments ||
+      data.remoteQueue.length > archive.limits.attachments || data.savedMedia.length > archive.limits.attachments ||
+      archiveMediaBytes > 40 * 1024 * 1024)) throw new Error("ChatGPT attachment data exceeds the archive limits.");
   if (options.repliesOnly) {
     data.messages = data.messages.filter(message => !/^(?:##\s*)?(?:you|user|human|system|tool)(?:\s|$)/i.test(message.role || ''));
     data.messageCount = data.messages.length;
@@ -239,9 +285,15 @@ async function processSessionDownload(data, options, signal) {
             const googleImage = data.siteName === 'Gemini' && item.kind === 'image' &&
               /^https:\/\/lh3\.(?:googleusercontent|google)\.com\/gg(?:-dl)?\//.test(url);
             const credentials = googleImage ? 'include' : 'omit';
-            const res = await fetch(url, { credentials, signal: controller.signal });
+            if (archive && !archive.assetUrl(url, "https://chatgpt.com")) throw new Error("Unsupported archive attachment host.");
+            const res = await fetch(url, { credentials, signal: controller.signal, ...(archive ? { redirect: "error" } : {}) });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            blob = globalThis.AIChatExporterCore.validateMedia(await res.blob(), item.kind);
+            const downloaded = archive ? await globalThis.AIChatExporterCore.limitedMedia(res, archive.limits.attachment) : await res.blob();
+            blob = globalThis.AIChatExporterCore.validateMedia(downloaded, item.kind);
+            if (archive) {
+              if (archiveMediaBytes + blob.size > 40 * 1024 * 1024) throw new Error("ChatGPT media exceeds the archive limit.");
+              archiveMediaBytes += blob.size;
+            }
             break;
           } catch (error) {
             blob = null;
@@ -304,6 +356,31 @@ async function processSessionDownload(data, options, signal) {
       `Media result: ${data.savedMedia.length} saved, ${data.failedFetches.length} failed.`,
       data.failedFetches.length ? "error" : "info"
     );
+  }
+
+  if (archive) {
+    const connection = globalThis.AIChatGPTArchiveConnection;
+    const saved = new Map(data.savedMedia.map(item => [item.filename, item.blob]));
+    const attachments = [];
+    for (const item of data.archiveAttachments) {
+      signal.throwIfAborted();
+      const blob = saved.get(item.filename);
+      const identity = Array.isArray(item.identity) && item.identity.length === 2 &&
+        item.identity.every(id => typeof id === "string" && /^[a-z0-9_-]{1,200}$/i.test(id))
+        ? await connection.hash(new TextEncoder().encode(JSON.stringify(item.identity))) : null;
+      let base64 = null;
+      if (blob?.size && blob.size <= archive.limits.attachment) {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        base64 = bytes.toBase64 ? bytes.toBase64() : btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(""));
+      }
+      attachments.push({ label: archive.cleanText(item.label || "attachment").slice(0, 512), identity, image: item.image === true,
+        mime: blob?.type || item.mime || "", data: base64 });
+    }
+    const { id, workspace, routeProject, projectTitle, sidebarStatus, raw } = data.archive;
+    const result = await connection.upload({ id, workspace, routeProject, projectTitle: projectTitle && archive.cleanText(projectTitle), sidebarStatus,
+      raw: archive.redact(raw), title: archive.cleanText(data.title).slice(0, 512),
+      messages: data.messages.map(({ id, role, text }) => ({ id, role, text: archive.cleanText(text) })), attachments }, signal, pairing);
+    return { archived: true, missingMedia: result.failures?.length || 0, projectDiagnostic: result.projectDiagnostic };
   }
 
   // Rewrite media references for failed fetches (local + remote) in markdown
